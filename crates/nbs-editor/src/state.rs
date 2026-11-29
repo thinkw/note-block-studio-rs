@@ -990,7 +990,10 @@ impl FileDialog {
             ),
             DialogAction::ExportHalfTick => (
                 tr("Export 20Hz straight layout", "导出 20Hz 直轨布局"),
-                vec![filter("Minecraft Schematic (*.schem)", "*.schem")],
+                vec![
+                    filter("Minecraft Schematic (*.schem)", "*.schem"),
+                    filter("Litematica Projection (*.litematic)", "*.litematic"),
+                ],
             ),
             // 端口自加：编码唱片数据箱。同一份 Litematica 容器，只是里面只有箱子没有红石。
             DialogAction::ExportDiscChest => (

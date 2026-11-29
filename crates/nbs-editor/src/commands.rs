@@ -2411,6 +2411,10 @@ machine that is already built; change the machine or its speed and these chests 
                     dialog.set_ext(f.extension());
                 }
             }
+            if action == DialogAction::ExportHalfTick {
+                // 直轨两种容器都出得了：界面选了哪一种，默认名与过滤器就跟着哪一种。
+                dialog.set_ext(state.half_tick_options.format.extension());
+            }
             if action == DialogAction::ExportDatapack {
                 // 原版：开 ZIP 时对话框是 `ZIP archive (*.zip)`、默认名 `dat_name + ".zip"`；
                 // 关掉 ZIP 时过滤器是空的“数据包目录”，默认名就是 `dat_name`（没有扩展名）。
