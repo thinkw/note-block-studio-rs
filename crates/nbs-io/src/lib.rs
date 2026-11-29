@@ -56,7 +56,7 @@ pub use fractal::{
 };
 pub use half_tick::{
     build as build_half_tick, export as export_half_tick, preview as preview_half_tick,
-    HalfTickOptions, HalfTickReport, SlotScore,
+    HalfTickFormat, HalfTickOptions, HalfTickReport, SlotScore, DEFAULT_RAIL_COMMAND,
 };
 pub use image_export::{export_png, render_image, ImageOptions};
 pub use maestro::{

@@ -34,6 +34,50 @@ pub struct Pos {
     pub z: i32,
 }
 
+/// 方块实体里的一个标签值。命令方块要用的就这四种，别的方块需要时再补。
+#[derive(Clone, Debug, PartialEq)]
+pub enum EntityTag {
+    Byte(i8),
+    Int(i32),
+    Long(i64),
+    Str(String),
+    /// 空的 `TAG_Compound`。26.2 的命令方块里 `components` 就是这个形状；
+    /// 写成列表会让读取方把后面的字段整体错位。
+    EmptyCompound,
+}
+
+/// 一格方块实体：位置、方块 id 与原版标签。`.schem` 侧包成
+/// `{Id, Pos, Data}`（同 [`crate::maestro`] 里箱子的写法），
+/// `.litematic` 侧摊平成 `TileEntities` 的一项。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockEntity {
+    pub pos: Pos,
+    pub id: String,
+    pub tags: Vec<(String, EntityTag)>,
+}
+
+impl BlockEntity {
+    /// 一颗 impulse 命令方块：字段按用户 26.2 存档里真被打过的那颗抄，
+    /// 只把游戏写回来的运行痕迹清成初值（`LastOutput` 干脆不写）。
+    pub fn command(pos: Pos, command: &str) -> Self {
+        Self {
+            pos,
+            id: "minecraft:command_block".to_string(),
+            tags: vec![
+                ("Command".to_string(), EntityTag::Str(command.to_string())),
+                ("auto".to_string(), EntityTag::Byte(0)),
+                ("conditionMet".to_string(), EntityTag::Byte(0)),
+                ("powered".to_string(), EntityTag::Byte(0)),
+                ("TrackOutput".to_string(), EntityTag::Byte(0)),
+                ("SuccessCount".to_string(), EntityTag::Int(0)),
+                ("UpdateLastExecution".to_string(), EntityTag::Byte(1)),
+                ("LastExecution".to_string(), EntityTag::Long(0)),
+                ("components".to_string(), EntityTag::EmptyCompound),
+            ],
+        }
+    }
+}
+
 impl Pos {
     pub const fn new(x: i32, y: i32, z: i32) -> Self {
         Self { x, y, z }
@@ -50,6 +94,7 @@ pub struct SpongeSchematic {
     palette: Vec<String>,
     index: HashMap<String, i32>,
     data_version: i32,
+    entities: Vec<BlockEntity>,
 }
 
 impl SpongeSchematic {
@@ -80,6 +125,7 @@ impl SpongeSchematic {
             palette: Vec::new(),
             index: HashMap::new(),
             data_version: DATA_VERSION,
+            entities: Vec::new(),
         };
         // palette 0 号必须是空气：整份网格初始就全指向它。
         assert_eq!(out.state("minecraft:air"), 0);
@@ -140,6 +186,29 @@ impl SpongeSchematic {
         self.cell(p).map(|i| self.cells[i])
     }
 
+    /// 挂一格方块实体；坐标落在网格外照 [`Self::set`] 一样报错，不静默丢。
+    pub fn entity(&mut self, e: BlockEntity) -> Result<(), String> {
+        if self.cell(e.pos).is_none() {
+            return Err(crate::tr(
+                &format!(
+                    "Internal error: block entity ({}, {}, {}) falls outside the {} × {} × {} schematic.",
+                    e.pos.x, e.pos.y, e.pos.z, self.width, self.height, self.length
+                ),
+                &format!(
+                    "内部错误：方块实体 ({}, {}, {}) 落在 {} × {} × {} 区域之外。",
+                    e.pos.x, e.pos.y, e.pos.z, self.width, self.height, self.length
+                ),
+            )
+            .to_string());
+        }
+        self.entities.push(e);
+        Ok(())
+    }
+
+    pub fn entities(&self) -> &[BlockEntity] {
+        &self.entities
+    }
+
     /// 改成目标游戏版本的 DataVersion；默认仍是 Java 1.21.4。
     pub fn with_data_version(mut self, data_version: i32) -> Self {
         self.data_version = data_version;
@@ -157,6 +226,20 @@ impl SpongeSchematic {
 
     pub fn palette_len(&self) -> usize {
         self.palette.len()
+    }
+
+    /// palette 本体（下标 → 状态串），给 `.litematic` 那侧转换用。
+    pub fn palette(&self) -> &[String] {
+        &self.palette
+    }
+
+    /// 逐格 palette 下标，顺序与 [`Self::cell`] 一致。
+    pub fn cells(&self) -> &[i32] {
+        &self.cells
+    }
+
+    pub fn data_version(&self) -> i32 {
+        self.data_version
     }
 
     /// 非空气方块总数，给导出报告的「变更清单」用。
@@ -181,6 +264,14 @@ impl SpongeSchematic {
                         .expect("镜像坐标仍在原网格内");
                 }
             }
+        }
+        for e in &self.entities {
+            out.entity(BlockEntity {
+                pos: Pos::new(self.width - 1 - e.pos.x, e.pos.y, e.pos.z),
+                id: e.id.clone(),
+                tags: e.tags.clone(),
+            })
+            .expect("镜像坐标仍在原网格内");
         }
         out
     }
@@ -207,8 +298,23 @@ impl SpongeSchematic {
             put_varint(&mut data, id);
         }
         n.byte_array("Data", &data);
-        // 本模块的机器不需要方块实体，但空列表照写：与已验证能读进的 MAESTRO 产物一致。
-        n.list("BlockEntities", 0, 10);
+        // 没有方块实体的机器照写空列表：与已验证能读进的 MAESTRO 产物一致。
+        n.list("BlockEntities", self.entities.len() as i32, 10);
+        for e in &self.entities {
+            // 列表元素是匿名复合标签：不写名字头，只写字段和收尾的 TAG_End。
+            n.string("Id", &e.id);
+            n.int_array("Pos", &[e.pos.x, e.pos.y, e.pos.z]);
+            n.compound("Data");
+            n.string("id", &e.id);
+            n.int("x", e.pos.x);
+            n.int("y", e.pos.y);
+            n.int("z", e.pos.z);
+            for (name, tag) in &e.tags {
+                put_entity_tag(&mut n, name, tag);
+            }
+            n.end(); // Data
+            n.end(); // BlockEntities 元素
+        }
         n.end();
         n.end();
         n.end();
@@ -268,6 +374,20 @@ fn mirror_x_state(state: &str) -> String {
     }
     out.push(']');
     out
+}
+
+/// 把一格方块实体标签按原版的标签类型写出来。`.litematic` 那侧摊平字段时共用这一份。
+pub(crate) fn put_entity_tag(n: &mut Nbt, name: &str, tag: &EntityTag) {
+    match tag {
+        EntityTag::Byte(v) => n.byte(name, *v as u8),
+        EntityTag::Int(v) => n.int(name, *v),
+        EntityTag::Long(v) => n.long(name, *v),
+        EntityTag::Str(v) => n.string(name, v),
+        EntityTag::EmptyCompound => {
+            n.compound(name);
+            n.end();
+        }
+    }
 }
 
 /// 无符号 LEB128：每字节低 7 位存数据，最高位为续位。
@@ -496,5 +616,73 @@ mod tests {
             );
             assert_eq!(s.at(p), None);
         }
+    }
+
+    #[test]
+    fn a_command_block_entity_is_written_in_the_vanilla_shape() {
+        let mut s = grid(3, 3, 3);
+        let p = Pos::new(1, 1, 2);
+        s.set(p, "minecraft:command_block[facing=south,conditional=false]")
+            .unwrap();
+        s.entity(BlockEntity::command(p, "/tp @p ~ ~3.7 ~-1 0 0"))
+            .unwrap();
+        assert!(
+            s.entity(BlockEntity::command(Pos::new(9, 9, 9), "x"))
+                .unwrap_err()
+                .contains("(9, 9, 9)"),
+            "越界的方块实体该被拒掉，不能悄悄丢"
+        );
+
+        let root = parse(&s.to_bytes()).unwrap();
+        let (ty, bes) = root
+            .get("Schematic")
+            .unwrap()
+            .get("Blocks")
+            .unwrap()
+            .get("BlockEntities")
+            .unwrap()
+            .as_list()
+            .expect("BlockEntities 该是列表");
+        assert_eq!(ty, 10, "元素得是复合标签");
+        assert_eq!(bes.len(), 1);
+        let be = &bes[0];
+        assert_eq!(
+            be.get("Id").and_then(Value::as_str),
+            Some("minecraft:command_block")
+        );
+        let (pos_ty, pos) = be.get("Pos").and_then(Value::as_list).expect("Pos 是 TAG_Int_Array");
+        assert_eq!(pos_ty, 3);
+        let xyz: Vec<i32> = pos.iter().filter_map(Value::as_i32).collect();
+        assert_eq!(xyz, vec![1, 1, 2]);
+
+        let data = be.get("Data").expect("原版标签在 Data 里");
+        assert_eq!(
+            data.get("Command").and_then(Value::as_str),
+            Some("/tp @p ~ ~3.7 ~-1 0 0")
+        );
+        assert_eq!(data.get("auto").and_then(Value::as_i8), Some(0));
+        assert_eq!(data.get("SuccessCount").and_then(Value::as_i32), Some(0));
+        assert_eq!(data.get("LastExecution").and_then(Value::as_i64), Some(0));
+        assert_eq!(data.get("x").and_then(Value::as_i32), Some(1));
+        assert!(
+            data.get("components").and_then(Value::fields).is_some(),
+            "components 是空复合标签，不是列表"
+        );
+        assert!(data.get("LastOutput").is_none(), "运行痕迹不该写进导出");
+    }
+
+    #[test]
+    fn mirroring_moves_block_entities_with_their_blocks() {
+        let mut s = grid(3, 2, 1);
+        let p = Pos::new(0, 0, 1);
+        s.set(p, "minecraft:command_block[facing=south,conditional=false]")
+            .unwrap();
+        s.entity(BlockEntity::command(p, "/say")).unwrap();
+        let s = s.mirrored_x();
+        assert_eq!(
+            s.entities()[0].pos,
+            Pos::new(2, 0, 1),
+            "镜像后实体要跟方块一起翻"
+        );
     }
 }

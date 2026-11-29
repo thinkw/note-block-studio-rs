@@ -817,6 +817,7 @@ fn build(song: &Song, opts: &DiscChestOptions) -> Result<(Litematic, DiscChestRe
 
     let mut doc = Litematic {
         gen: opts.machine.generation(),
+        data_version: None,
         name: song_name(song),
         author: song.meta.author.clone(),
         description: String::new(),
