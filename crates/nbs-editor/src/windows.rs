@@ -9241,12 +9241,11 @@ fn fractal_export_window(state: &mut EditorState, ui: &mut Ui) {
     });
 }
 
-/// 端口自加：自家 20Hz 三槽直轨。整机水平镜像，朝南看时开关在左、车道向右；
-/// 报告检查共用总线、触发链和支撑，真机时序尚未验收。
+/// 端口自加：自家 20Hz 七区直轨。恒定 91 列，不镜像；报告量的是空间兑现与触发链。
 fn half_tick_export_window(state: &mut EditorState, ui: &mut Ui) {
     ui.label(tr(
-        "Each repeater drives three note slots; five repeaters cover one 15-slot lane. Lanes are added automatically with a one-block gap. The whole machine is mirrored horizontally so that, when facing south, the switch is on the left and lanes run left to right.\nGap repeaters face east. The leftmost lane waits two redstone ticks, the middle lane one, and the rightmost none. In-game timing still needs a real test.",
-        "每颗中继器管三个音槽，五颗中继器组成一条 15 槽车道。车道按复音自动增加，道间留 1 格。整机水平镜像后，朝南看时开关在左，车道从左向右。\n段间中继器朝东；最左道延迟两个红石刻，中间道延迟一个，最右道不延迟。真机时序还要验收。",
+        "91 columns wide, 31 group columns of three note slots each: one game tick has 91 slots. Seven pan zones trade lateral distance for volume and panning, each zone seam carries a repeater and shifts its zone 0 to 3 cells down the track. Both 10Hz rows share the z=5 bus and the feed column sits in the middle. The machine is not mirrored: file x runs opposite to the world, while facing strings stay absolute. Verified in-game with the song it was tuned on.",
+        "恒定 91 列、31 根组列，一根组列管三格音槽，也就是每个 game tick 91 槽。七个声像区用横距换音量和声道：区界放中继器，同时把整区往后挪 0 到 3 格。两条 10Hz 排共用 z=5 总线，进线柱落在正中列。整机不做水平镜像——文件 x 轴与游戏里相反，而 facing 字符串是绝对方向。真机已按调它用的那首歌验收过。",
     ));
     ui.separator();
     let mut changed = false;
@@ -9255,6 +9254,22 @@ fn half_tick_export_window(state: &mut EditorState, ui: &mut Ui) {
         tr("Include locked layers", "包含锁定层"),
     );
     changed |= locked.clicked();
+    ui.horizontal(|ui| {
+        ui.label(tr("Slot choice", "抢槽口径"));
+        for (value, en, zh) in [
+            (nbs_io::SlotScore::Volume, "keep volume", "保音量"),
+            (nbs_io::SlotScore::Pan, "keep panning", "保声道"),
+        ] {
+            let picked = ui
+                .selectable_value(&mut state.half_tick_options.slot_score, value, tr(en, zh))
+                .clicked();
+            changed |= picked;
+        }
+    });
+    ui.small(tr(
+        "One lateral distance drives both volume and |panning|, so only one of them can be honoured; the other is ignored completely.",
+        "横距同时决定音量和 |声道|，两者不可能都准，所以另一边完全忽略。",
+    ));
     ui.horizontal(|ui| {
         ui.label(tr("Framework block", "框架方块"));
         let edit = ui.add(
