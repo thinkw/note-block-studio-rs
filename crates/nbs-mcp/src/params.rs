@@ -9,12 +9,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use nbs_control::{
-    BatchField, CellNote, ExportFormat, ImportEnhancedOptions, ImportMidiOptions, LayerSet, Op,
-    Playback, Scope, SelectTarget, SetMeta, TabRef, TranscribeOptions,
+    BatchField, CellNote, ExportFormat, ImportEnhancedOptions, ImportMidiOptions, LayerSet,
+    NoteFilter, NoteView, Op, Playback, Scope, SelectTarget, SetMeta, TabRef, TranscribeOptions,
 };
 
 /// 只读工具的可选标签寻址；省略 = 当前标签。
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TabOnly {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -22,6 +23,7 @@ pub struct TabOnly {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SwitchTab {
     #[schemars(description = "稳定 id 或当前位置 index，二选一")]
     pub tab: TabRef,
@@ -34,6 +36,7 @@ impl From<SwitchTab> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CloseTab {
     #[schemars(description = "稳定 id 或当前位置 index，二选一")]
     pub tab: TabRef,
@@ -53,6 +56,7 @@ impl From<CloseTab> for Op {
 
 /// `run_action` 逃生舱的一条调用：动作名 + 它的参数原样。
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunAction {
     #[schemars(description = "稳定 id 或当前位置 index；交互动作只允许当前标签")]
     #[serde(default)]
@@ -79,6 +83,7 @@ impl From<RunAction> for Op {
 
 /// `set_notes` / `remove_cells` 里的一格坐标。
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CellRef {
     #[schemars(description = "tick 列号，从 0 起算，和 .nbs 文件一致")]
     pub tick: u32,
@@ -159,6 +164,7 @@ impl JsonSchema for Pitch {
 
 /// `set_notes` 的一格。字段和 [`CellNote`] 一一对应，只差音高允许用音名写。
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CellInput {
     #[schemars(description = "tick 列号，从 0 起算，和 .nbs 文件一致")]
     pub tick: u32,
@@ -195,6 +201,7 @@ impl From<CellInput> for CellNote {
 
 /// 只带 `expect_rev` 的写操作（把浮动选区落回歌曲）。
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RevOnly {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -215,6 +222,7 @@ impl From<RevOnly> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GetNotes {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -241,6 +249,21 @@ pub struct GetNotes {
     )]
     #[serde(default)]
     pub bars: Option<[u32; 2]>,
+    #[schemars(
+        description = "一次最多回多少条（cells / columns 按格算，runs 按段算）；省略 = 1000，硬上限 20000，写更大只会被压回来"
+    )]
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[schemars(
+        description = "按多大载荷折算条数；省略 = 131072 字节，硬上限 1048576。和 limit 谁小谁管，回执会说清是哪一条卡住的"
+    )]
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    #[schemars(
+        description = "回什么形状：cells（默认，逐格，带小节文字视图）| columns（八条等长数组，同数据省三成字节）| runs（连续延音段摘要，读长音用）"
+    )]
+    #[serde(default)]
+    pub view: Option<NoteView>,
 }
 
 impl From<GetNotes> for Op {
@@ -252,11 +275,38 @@ impl From<GetNotes> for Op {
             layer_to: a.layer_to,
             ticks_per_bar: a.ticks_per_bar,
             bars: a.bars,
+            limit: a.limit,
+            max_bytes: a.max_bytes,
+            view: a.view,
         }
     }
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetLayers {
+    #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
+    #[serde(default)]
+    pub tab: Option<TabRef>,
+    #[schemars(description = "起始层号，含；省略 = 0")]
+    #[serde(default)]
+    pub layer_from: Option<u32>,
+    #[schemars(description = "结束层号，含；省略 = 最后一层。层多时给个窗口，整张表按层数算字节")]
+    #[serde(default)]
+    pub layer_to: Option<u32>,
+}
+
+impl From<GetLayers> for Op {
+    fn from(a: GetLayers) -> Self {
+        Op::GetLayers {
+            layer_from: a.layer_from,
+            layer_to: a.layer_to,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetNotes {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -286,12 +336,26 @@ impl From<SetNotes> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RemoveCells {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
     pub tab: Option<TabRef>,
-    #[schemars(description = "要摘掉的格子坐标；空格子不算改动")]
+    #[schemars(description = "要摘掉的格子坐标；空格子不算改动。和 scope 二选一")]
+    #[serde(default)]
     pub cells: Vec<CellRef>,
+    #[schemars(
+        description = "按范围摘：{\"scope\":\"rect\",\"tick_from\":0,\"layer_from\":0,\"tick_to\":31,\"layer_to\":3} 或 {\"scope\":\"all\"}。\
+只动范围内**已有音符**的格子；selection 不认（浮动选区里的音符已经离开网格了，放回去是 place_selection）"
+    )]
+    #[serde(default)]
+    pub scope: Option<Scope>,
+    #[schemars(
+        description = "范围内再挑一刀，只在给了 scope 时有意义：instrument / key_from / key_to / \
+velocity_min / velocity_max / outside_mc_range。省略 = 范围内全删。每格都算「与」"
+    )]
+    #[serde(default)]
+    pub filter: Option<NoteFilter>,
     #[schemars(description = "写进撤销历史的那句话，省略则用默认描述")]
     #[serde(default)]
     pub label: Option<String>,
@@ -306,6 +370,8 @@ impl From<RemoveCells> for Op {
     fn from(a: RemoveCells) -> Self {
         Op::RemoveCells {
             cells: a.cells.into_iter().map(|c| (c.tick, c.layer)).collect(),
+            scope: a.scope,
+            filter: a.filter,
             label: a.label,
             expect_rev: a.expect_rev,
         }
@@ -313,17 +379,34 @@ impl From<RemoveCells> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BatchFieldArgs {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
     pub tab: Option<TabRef>,
     #[schemars(description = "要批量改哪个字段")]
     pub field: BatchField,
-    #[schemars(description = "\"set\" = 直接赋值；\"add\" = 在现值上加，越界由服务端夹取并回报")]
+    #[schemars(
+        description = "\"set\" = 直接赋值；\"add\" = 在现值上加，越界由服务端夹取并回报；\
+\"run\" = 按段内第几格取 values 那一档（一次铺完整条渐强／渐弱线），段=同层同乐器同音高且 tick 连续，\
+和 get_notes 的 view=runs 同一套切法"
+    )]
     pub mode: String,
-    #[schemars(description = "写入或叠加的数，边界由 field 决定")]
-    pub value: i32,
-    #[schemars(description = "作用范围：all / selection / rect。rect 只动范围内已有音符的格子")]
+    #[schemars(
+        description = "set / add 要填的数，边界由 field 决定；mode=run 时请省掉这一格（档位表在 values 里）"
+    )]
+    #[serde(default)]
+    pub value: Option<i32>,
+    #[schemars(
+        description = "mode=run 的档位表：段里第 i 格取 values[i]。比表短的段沿用最后一档（回执会说几句）。\
+隔 tick 的音各成一段、只会吃到第一档，那种线请先用 set_notes 补密或改 scope"
+    )]
+    #[serde(default)]
+    pub values: Option<Vec<i32>>,
+    #[schemars(
+        description = "作用范围：all / selection / rect。rect 只动范围内已有音符的格子；\
+mode=run 只认 all / rect（浮动选区没有网格位置，切不出段）"
+    )]
     pub scope: Scope,
     #[schemars(description = "写进撤销历史的那句话，省略则用默认描述")]
     #[serde(default)]
@@ -341,6 +424,7 @@ impl From<BatchFieldArgs> for Op {
             field: a.field,
             mode: a.mode,
             value: a.value,
+            values: a.values,
             scope: a.scope,
             label: a.label,
             expect_rev: a.expect_rev,
@@ -349,6 +433,7 @@ impl From<BatchFieldArgs> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Transpose {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -375,6 +460,7 @@ impl From<Transpose> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Select {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -398,6 +484,7 @@ impl From<Select> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LayerAdd {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -426,6 +513,7 @@ impl From<LayerAdd> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LayerIndex {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -449,6 +537,7 @@ impl From<LayerIndex> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LayerUpdate {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -475,6 +564,7 @@ impl From<LayerUpdate> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LayerMove {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -501,6 +591,7 @@ impl From<LayerMove> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetMetaArgs {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -525,6 +616,7 @@ impl From<SetMetaArgs> for Op {
 
 /// `undo` / `redo` 共用：一个形状对应两个方向，所以转成哪个 `Op` 由调用处定。
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Steps {
     #[schemars(description = "稳定 id 或当前位置 index，二选一；省略 = 当前标签")]
     #[serde(default)]
@@ -538,6 +630,7 @@ pub struct Steps {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ClearSong {
     #[schemars(description = "稳定 id 或当前位置 index；清空只允许当前标签")]
     #[serde(default)]
@@ -562,6 +655,7 @@ impl From<ClearSong> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Seek {
     #[schemars(description = "落点 tick，可以是小数（落在两格之间）；负数被拒")]
     pub tick: f64,
@@ -574,6 +668,7 @@ impl From<Seek> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetLoop {
     #[schemars(description = "循环开关；只改这一项，不动其他元数据")]
     pub enabled: bool,
@@ -586,6 +681,7 @@ impl From<SetLoop> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OpenPath {
     #[schemars(
         description = "要开的 .nbs / .schematic 绝对路径，必须落在编辑器允许的目录里（启动时的 --control-dir）"
@@ -606,6 +702,7 @@ impl From<OpenPath> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SavePath {
     #[schemars(description = "目标 .nbs 路径，必须落在编辑器允许的目录里")]
     pub path: String,
@@ -632,6 +729,7 @@ impl From<SavePath> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ImportMidi {
     #[schemars(description = "要导入的 .mid 路径，必须落在编辑器允许的目录里")]
     pub path: String,
@@ -668,6 +766,7 @@ impl From<ImportMidi> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InspectMidi {
     #[schemars(description = "要看的那个 .mid 路径，必须落在编辑器允许的目录里")]
     pub path: String,
@@ -692,6 +791,7 @@ impl From<InspectMidi> for Op {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Export {
     #[schemars(description = "输出路径，必须落在编辑器允许的目录里")]
     pub path: String,
@@ -726,6 +826,7 @@ impl From<Export> for Op {
 
 /// `job_status` / `job_cancel` 共用：同一个 id 对应两个动作，转成哪个 `Op` 由调用处定。
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct JobId {
     #[schemars(description = "export 回执里带回来的任务句柄")]
     pub id: u64,
@@ -733,6 +834,7 @@ pub struct JobId {
 
 /// `transcribe_probe` 没有参数：它只是问本机转录环境现在是什么样子。
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TranscribePrepareEnv {
     #[schemars(
         description = "装 cu128（CUDA）构建还是 CPU 构建；省略 = 用编辑器「音频转 MIDI」窗口里当前那个勾。这一步要下几百 MB"
@@ -743,6 +845,7 @@ pub struct TranscribePrepareEnv {
 
 /// `transcribe_prepare_model` 与 `transcribe_audio` 共用同一份 `options`。
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TranscribePrepareModel {
     #[schemars(
         description = "要预检的模型与解码参数；省略哪个字段就用窗口里当前那一份。这一步会按名字下权重（CC BY-NC 4.0），也要人勾过许可"
@@ -752,6 +855,7 @@ pub struct TranscribePrepareModel {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TranscribeAudio {
     #[schemars(
         description = "要识别的音频路径，必须落在编辑器允许的目录里且真的存在（wav/flac/mp3/ogg/m4a/aac/aif/aiff/opus/webm）"
@@ -856,6 +960,70 @@ mod tests {
             let err = cell(bad.clone()).unwrap_err().to_string();
             assert!(err.contains("要么给"), "{bad} → {err}");
         }
+    }
+
+    /// 拼错的字段名不能被读成「省略」：`velocity` 写成 `veloctiy` 时力度悄悄落回默认值，
+    /// 回执却是成功，这种错只有耳朵能发现。MCP 这一层的入参结构一律 `deny_unknown_fields`，
+    /// 而且这份严格要出现在 schema 里（AI 先读 schema 再拼参数），不能只在服务端生效。
+    /// 管的只是顶层入参对象：`$defs` 里的协议结构（`tab` / `options` / `meta`）照各自的默认值走，
+    /// 那套形状还要服务线协议的前后兼容。
+    #[test]
+    fn every_input_struct_refuses_fields_it_does_not_declare() {
+        macro_rules! strict {
+            ($($t:ty),+ $(,)?) => {
+                $(
+                    let schema = serde_json::to_value(schemars::schema_for!($t)).unwrap();
+                    assert_eq!(
+                        schema.get("additionalProperties"),
+                        Some(&serde_json::json!(false)),
+                        concat!(stringify!($t), " 的 schema 没声明自己不收多余字段")
+                    );
+                    let err = serde_json::from_value::<$t>(serde_json::json!({"not_a_field": 1}))
+                        .expect_err("未知字段该被拒");
+                    let why = err.to_string();
+                    assert!(
+                        why.contains("not_a_field"),
+                        "{} 的报错要点名拼错的那个字段：{}",
+                        stringify!($t),
+                        why
+                    );
+                )+
+            };
+        }
+        strict!(
+            TabOnly,
+            SwitchTab,
+            CloseTab,
+            RunAction,
+            CellRef,
+            CellInput,
+            RevOnly,
+            GetNotes,
+            GetLayers,
+            SetNotes,
+            RemoveCells,
+            BatchFieldArgs,
+            Transpose,
+            Select,
+            LayerAdd,
+            LayerIndex,
+            LayerUpdate,
+            LayerMove,
+            SetMetaArgs,
+            Steps,
+            ClearSong,
+            Seek,
+            SetLoop,
+            OpenPath,
+            SavePath,
+            ImportMidi,
+            InspectMidi,
+            Export,
+            JobId,
+            TranscribePrepareEnv,
+            TranscribePrepareModel,
+            TranscribeAudio,
+        );
     }
 
     /// AI 是先读 schema 再拼参数的，所以 schema 必须同时把两种写法说出来；

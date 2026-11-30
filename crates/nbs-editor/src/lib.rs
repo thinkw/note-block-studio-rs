@@ -575,6 +575,201 @@ mod gui_window_tests {
         ctx.run(input, |ctx| crate::show(ctx, state))
     }
 
+    /// 用户反馈：20Hz 导出窗报告一长就顶出屏幕，底部「关闭」和右上角的叉一起摸不着。
+    /// 这里量的就是「过长要能滚」本身：窗口外框得夹在屏幕里，夹住之后底部那排按钮
+    /// 还要滚得出来（不能只是裁掉），而矮窗（原版 140×130 的节拍计）不能被同一处改动撑高。
+    #[test]
+    fn a_tall_window_is_clamped_to_the_screen_and_a_short_one_keeps_its_size() {
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        state.theme.apply(&ctx);
+        state.prefs.language = 1;
+        let height = |id: &str| -> f32 {
+            ctx.memory(|m| m.area_rect(egui::Id::new(id)))
+                .map(|r| r.height())
+                .unwrap_or_else(|| panic!("{id} 应当画出来"))
+        };
+
+        state.window = Some(WindowKind::TempoTapper);
+        frame(&mut state, &ctx);
+        let short = height("nbs_win_TempoTapper");
+
+        // 同一份曲：直轨 + 听点轨道的这扇窗正文量出来 348 高（`scroll_body` 的探针实测），
+        // 所以要拿一块 640×420 的屏幕才装不下——上限 = 420 − 150 = 270。
+        state.half_tick_options.listener_rail = true;
+        state.window = Some(WindowKind::HalfTickExport);
+        let mut small = base_input();
+        small.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(640.0, 420.0),
+        ));
+        // 底部那排按钮（导出 / 使用默认值 / 关闭）的标志：取「关闭」落笔点，
+        // 同屏多处重名时取最下面那一处。
+        let at = |out: &egui::FullOutput, want: &str| -> Option<egui::Pos2> {
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text() == want => Some(t.pos),
+                    _ => None,
+                })
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+        };
+        let need = |out: &egui::FullOutput, want: &str| -> egui::Pos2 {
+            at(out, want).unwrap_or_else(|| panic!("窗里该画得出「{want}」"))
+        };
+
+        // 第 1 帧是量高度的那一帧：按原样铺，底部那排整个落在 420 的屏幕外，
+        // 连图元都被裁掉——这就是用户报的「关不掉」。第 2 帧起才套上滚动区。
+        let out = frame_out(&mut state, &ctx, small.clone());
+        assert!(
+            at(&out, "关闭").is_none(),
+            "量高度那一帧不套滚动区，「关闭」应当整颗出视口被裁掉（否则这用例就没对照了）"
+        );
+        frame_out(&mut state, &ctx, small.clone());
+        let out = frame_out(&mut state, &ctx, small.clone());
+        assert!(!out.shapes.is_empty(), "小屏幕上 20Hz 窗也要真的画出内容");
+        let tall = height("nbs_win_HalfTickExport");
+        assert!(
+            tall <= 420.0,
+            "窗口外框必须夹在屏幕里，不能顶出屏幕：高 {tall} 对屏幕 420"
+        );
+        assert!(
+            tall > 260.0,
+            "正文那么长，夹完应当贴着上限而不是被压成一条缝：{tall}"
+        );
+        assert!(
+            short < 200.0,
+            "矮窗不该被滚动区撑到上限（量完不超高就不套）：{short}"
+        );
+
+        // 折叠线以下的内容要点得到。滚动区连裁带省：视口外那一截整个不进 `shapes`
+        // （egui 按 clip_rect 剔图元），所以「画没画得出」就是可见性的现成探针，
+        // 最后再真点一下坐实。滚轮只认指针下面那块，先给一帧把 hover 落进窗里。
+        let center = egui::pos2(320.0, 200.0);
+        let mut hover = small.clone();
+        hover.events.push(egui::Event::PointerMoved(center));
+        let out = frame_out(&mut state, &ctx, hover);
+        assert!(
+            at(&out, "关闭").is_none(),
+            "套上滚动区之后、没滚之前，底部那排应当在视口外"
+        );
+        for _ in 0..6 {
+            let mut wheel = small.clone();
+            wheel.events.push(egui::Event::PointerMoved(center));
+            wheel.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Page,
+                delta: egui::vec2(0.0, -1.0),
+                modifiers: Default::default(),
+            });
+            frame_out(&mut state, &ctx, wheel);
+        }
+        let out = frame_out(&mut state, &ctx, small.clone());
+        let after = need(&out, "关闭");
+        // 点「关闭」文字右边一点：按钮文字四周还有内边距，落笔点本身在边框上。
+        let click = after + egui::vec2(10.0, 6.0);
+        for pressed in [true, false] {
+            let mut raw = small.clone();
+            raw.events.push(egui::Event::PointerMoved(click));
+            raw.events.push(egui::Event::PointerButton {
+                pos: click,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+            frame_out(&mut state, &ctx, raw);
+        }
+        assert_eq!(
+            state.window,
+            None,
+            "滚到底之后点得到「关闭」（滚到 {after:?}）"
+        );
+    }
+
+    /// Escape 现在关所有界面（以前只有欢迎窗 / 歌曲信息 / 首选项三扇认）。
+    /// 让位规则分两处钉：模态框压在上面时这一下归模态框、输入框拿着焦点时先还给控件，
+    /// 这两条帧级能验；菜单/弹层那几道在 `windows.rs` 直接量 `escape_pressed`。
+    /// 已经自己认 Esc 的那几扇走各自那条路（`handles_escape_itself`）。
+    #[test]
+    fn escape_closes_any_window_but_yields_to_the_layer_above_it() {
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        state.theme.apply(&ctx);
+        state.prefs.language = 1;
+        state.window = None;
+        let esc = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..base_input()
+        };
+
+        // 1) 普通窗口：一按就关，走的是和点叉同一条收尾。
+        state.window = Some(WindowKind::HalfTickExport);
+        frame_out(&mut state, &ctx, esc());
+        assert_eq!(state.window, None, "Escape 应当关掉 20Hz 导出窗");
+
+        // 2) 换个不认识的窗口也一样，别只对某一扇生效。
+        state.window = Some(WindowKind::MaestroExport);
+        frame_out(&mut state, &ctx, esc());
+        assert_eq!(state.window, None, "Escape 应当对所有窗口生效");
+
+        // 3) 顶栏菜单 / 右键菜单 / 焦点这三道闸在 `windows.rs` 的
+        //    `escape_pressed_yields_to_menus_and_focus` 里直接量函数：帧级用例顶不动它们，
+        //    `menubar_open` 每帧由菜单条绘制重算，这里设完到 `show_windows` 已被覆盖。
+
+        // 4) 输入框/滑杆拿着焦点：先还给控件，这一帧不关窗。焦点得在同一趟 pass 里给——
+        //    帧外那次 `request_focus` 到 `show_windows` 时已经读不到了（实测窗口照关）。
+        state.window = Some(WindowKind::Statistics);
+        crate::fonts::warm_up(&ctx);
+        {
+            let _lock = frame_lock();
+            let _ = ctx.run(esc(), |ctx| {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("nbs_fake_textedit")));
+                crate::show(ctx, &mut state);
+            });
+        }
+        assert_eq!(
+            state.window,
+            Some(WindowKind::Statistics),
+            "焦点还在控件上时不该关窗"
+        );
+
+        // 4b) 焦点交还之后，下一次 Escape 就关得掉——闸门不是死路。
+        {
+            let _lock = frame_lock();
+            ctx.run(esc(), |ctx| {
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("nbs_fake_textedit")));
+                crate::show(ctx, &mut state);
+            });
+        }
+        assert_eq!(
+            state.window,
+            None,
+            "焦点交还之后这一下应当归窗口"
+        );
+
+        // 5) 模态框压在窗口上：这一下归模态框（等价于它的叉），窗口留着等下一次。
+        state.window = Some(WindowKind::Statistics);
+        state.modals.items.push_back(state::Modal {
+            title: "n",
+            text: "三键问句".into(),
+            buttons: state::ModalButtons::YesNoCancel,
+        });
+        frame_out(&mut state, &ctx, esc());
+        assert!(state.modals.is_empty(), "Escape 应当答掉模态框（算「取消」）");
+        assert_eq!(
+            state.window,
+            Some(WindowKind::Statistics),
+            "一次按键只关最上面那一层，底下的窗口要留着"
+        );
+    }
+
     /// 原版图层名是常驻 `draw_text_edit`（内容宽 72）：超框字符断行后被框高裁掉，
     /// 视觉上只显示放得下的前缀。非编辑态裸画文本没有框，长名会溢出压到音量/声像
     /// 图标（验收 #82）；截断实现见 layers_panel 的 `clip_label`。
@@ -1727,7 +1922,17 @@ mod gui_window_tests {
         assert_eq!(
             state.modals.items.len(),
             1,
-            "第一次用要先说明「这是自带红石的整机」"
+            "第一次用要先说明「投影里没有时钟也没有电源」"
+        );
+        let notice = &state.modals.items[0].text;
+        assert!(
+            (notice.contains("没有时钟") || notice.contains("no clock"))
+                && (notice.contains("自检") || notice.contains("dust check")),
+            "提示要说清没有时钟/电源，并把报告里那条自检指出来：{notice}"
+        );
+        assert!(
+            !notice.contains("贴下去就能响") && !notice.contains("plays once pasted"),
+            "「自带红石、贴下去就能响」这个旧口径不许回来：{notice}"
         );
         assert_eq!(state.window, None, "提示没答完之前不开窗");
         assert!(state.fractal_report.is_some(), "开窗前先算好机体与清单");
@@ -1841,6 +2046,119 @@ mod gui_window_tests {
             status.contains("game tick"),
             "状态区要写出实际时间基：{status}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 自家 20Hz 直轨布局走完整链路：菜单入口 → 窗口上屏 → 空歌闸门 →
+    /// `.schem` 保存框 → 真落盘。断言磁盘字节、报告和界面文本。
+    #[test]
+    fn half_tick_menu_entry_dialog_and_file_are_real() {
+        let _prefs = crate::isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        state.theme.apply(&ctx);
+        state.window = None;
+
+        dispatch(&mut state, commands::Command::OpenHalfTickExport, &ctx);
+        assert_eq!(state.window, Some(WindowKind::HalfTickExport));
+        let report = state.half_tick_report.clone().expect("开窗前先算好机体与自检");
+        assert!(report.notes > 0);
+        assert_eq!(report.size[0], 91);
+        assert_eq!(report.slots_per_tick, 91);
+        assert_eq!(report.input_x, 45);
+        assert_eq!(report.dropped_no_slot, 0);
+        assert_eq!(report.framework_block, "minecraft:smooth_stone");
+        assert!(report.longest_wire <= 15);
+        assert_eq!(report.notes_missing_trigger, 0);
+        assert_eq!(report.notes_missing_instrument, 0);
+        assert_eq!(report.notes_missing_support, 0);
+        assert_eq!(report.switch_buttons, 1);
+        assert_eq!(report.switch_pistons, 1);
+        assert_eq!(report.switch_redstone_blocks, 1);
+        assert_eq!(report.switch_repeaters, 1);
+
+        let _zh = crate::LangGuard::set(1);
+        state.prefs.language = 1;
+        let painted: Vec<String> = settle(&mut state, &ctx)
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        for want in ["20Hz 直轨布局", "包含锁定层", "抢槽口径", "框架方块", "听点轨道（命令方块）", "导出格式", "机体与自检", "导出", "关闭"] {
+            assert!(painted.iter().any(|t| t == want), "窗口里应画得出「{want}」: {painted:?}");
+        }
+        // 轨道没勾时那句命令不该出现在界面上，报告里也不该有一句轨道。
+        assert!(!painted.iter().any(|t| t == "轨道命令"), "没勾轨道就别摆命令框");
+        assert!(!state.half_tick_report.as_ref().unwrap().lines().join("\n").contains("听点轨道"));
+
+        state.half_tick_options.listener_rail = true;
+        state.refresh_half_tick_preview();
+        let painted: Vec<String> = settle(&mut state, &ctx)
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(painted.iter().any(|t| t == "轨道命令"), "勾上轨道后要画得出命令框: {painted:?}");
+        let r = state.half_tick_report.clone().unwrap();
+        assert_eq!(r.rail_lift, 2);
+        assert_eq!(r.size[1], 7 + r.rail_lift, "整机跟着抬高");
+        assert!(r.rail_command_blocks > 0);
+        assert_eq!(r.rail_entities, r.rail_command_blocks);
+        let text = r.lines().join("\n");
+        assert!(text.contains("听点轨道") && text.contains(nbs_io::DEFAULT_RAIL_COMMAND), "{text}");
+
+        let demo = state.doc.song.clone();
+        state.doc.replace_song(nbs_core::model::Song::new());
+        state.refresh_half_tick_preview();
+        dispatch(&mut state, commands::Command::ExportHalfTickChecked, &ctx);
+        assert_eq!(state.modals.items.len(), 1, "空歌该被闸门拦下");
+        assert!(state.file_dialog.is_none());
+        dispatch(&mut state, commands::Command::AnswerModal(true), &ctx);
+        state.doc.replace_song(demo);
+        state.refresh_half_tick_preview();
+
+        state.doc.song.filename = Some(PathBuf::from("Rust Rewrite Demo.nbs"));
+        dispatch(
+            &mut state,
+            commands::Command::OpenDialog(state::DialogAction::ExportHalfTick),
+            &ctx,
+        );
+        let dialog = state.file_dialog.as_ref().expect("对话框已打开");
+        assert_eq!(dialog.ext, "schem");
+        assert!(dialog.save);
+        assert_eq!(dialog.name, "Rust Rewrite Demo.schem");
+
+        let dir = scratch("half_tick");
+        let out = dir.join("straight.schem");
+        dispatch(&mut state, commands::Command::DialogConfirm(out.clone()), &ctx);
+        let bytes = std::fs::read(&out).expect("20Hz 直轨布局已落盘");
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+        assert!(state.export_status.is_some());
+        assert_eq!(state.window, Some(WindowKind::HalfTickExport));
+        assert!(state.half_tick_report.as_ref().unwrap().notes > 0);
+        assert!(state.half_tick_report.as_ref().unwrap().listener_rail);
+
+        // 选了投影格式，默认名与后缀要一起换过去；落盘的还是 gzip NBT。
+        state.half_tick_options.format = nbs_io::HalfTickFormat::Litematic;
+        dispatch(
+            &mut state,
+            commands::Command::OpenDialog(state::DialogAction::ExportHalfTick),
+            &ctx,
+        );
+        let dialog = state.file_dialog.as_ref().expect("对话框已打开");
+        assert_eq!(dialog.ext, "litematic");
+        assert_eq!(dialog.name, "Rust Rewrite Demo.litematic");
+        let out = dir.join("straight.litematic");
+        dispatch(&mut state, commands::Command::DialogConfirm(out.clone()), &ctx);
+        let bytes = std::fs::read(&out).expect("投影格式的直轨机体已落盘");
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+        assert_eq!(state.half_tick_report.as_ref().unwrap().format, nbs_io::HalfTickFormat::Litematic);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4682,6 +5000,90 @@ mod gui_window_tests {
             assert!(y > prev_y, "「{label}」画在第 {y} 行，顺序不对");
             prev_y = y;
         }
+    }
+
+    /// 端口自加（刀2）：编辑菜单里「最近操作……」子菜单逐条画出「序号 · 动作名 · 范围」，
+    /// 最新一步排最前，`●` 标在当前位置那一条上（点它什么都不会发生，所以是灰的）。
+    /// 原版 Edit 菜单只有 Undo / Redo 两行，16 格历史表从不显示动作名。
+    #[test]
+    fn history_submenu_lists_recent_steps_newest_first() {
+        // 历史动作名是在记录那一刻按线程语言定型的，先钉成中文再落笔。
+        let _zh = crate::LangGuard::set(1);
+        let ctx = egui::Context::default();
+        let mut state = state_with_selection();
+        state.theme.apply(&ctx);
+        state.doc.replace_song(nbs_core::model::Song::new());
+        state
+            .doc
+            .place_note(3, 1, nbs_core::model::Note::new(0, 45));
+        state
+            .doc
+            .place_note(40, 2, nbs_core::model::Note::new(0, 45));
+        click_text(&mut state, &ctx, "编辑");
+        click_text(&mut state, &ctx, "最近操作……");
+        let rows = drawn_at(&mut state, &ctx);
+        let y_of = |t: &str| {
+            rows.iter()
+                .find(|(s, _)| s == t)
+                .map(|(_, pos)| pos.y)
+                .unwrap_or_else(|| panic!("子菜单里没画出「{t}」，实得：{rows:?}"))
+        };
+        let newest = y_of("● 2. 放置音符  (tick 40–40 · 层 2–2)");
+        let oldest = y_of("1. 放置音符  (tick 3–3 · 层 1–1)");
+        assert!(newest < oldest, "最新的一步要排在更上面");
+    }
+
+    /// 上屏检查（「代码里有 ≠ 看得见」）：撤销之后，被撤掉的那一格必须真在网格上描出
+    /// 一圈边框，而不是只把状态挂在 `EditorState` 上；淡出结束后不再画。
+    /// 认的是**矩形位置**而不是颜色：描边色带 alpha，egui 落形时会把 rgb 一起乘掉，
+    /// 颜色每帧都在变，只有格子的几何是恒定的。
+    #[test]
+    fn the_undo_reveal_reaches_the_screen() {
+        let _zh = crate::LangGuard::set(1);
+        let ctx = egui::Context::default();
+        let mut state = state_with_selection();
+        state.theme.apply(&ctx);
+        state.doc.replace_song(nbs_core::model::Song::new());
+        state
+            .doc
+            .place_note(3, 1, nbs_core::model::Note::new(0, 45));
+        // 先让布局落定：网格起点要等首帧分配才知道，`cell_rect` 给的是屏幕绝对坐标。
+        let before = settle(&mut state, &ctx);
+        crate::commands::dispatch(&mut state, crate::commands::Command::Undo, &ctx);
+        let out = settle(&mut state, &ctx);
+        // (3, 1) 就在视口左上角这一带，撤销不会推动视口，两帧能共用同一个落点。
+        let want = state
+            .viewport
+            .cell_rect(3, 1)
+            .shrink(2.0 * state.viewport.u());
+        let marks = |frame: &egui::FullOutput| {
+            frame
+                .shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) => {
+                        r.stroke.width > 0.0
+                            && r.fill == egui::Color32::TRANSPARENT
+                            && r.rect == want
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        assert_eq!(
+            marks(&out),
+            marks(&before) + 1,
+            "(3, 1) 那格的定位边框没上屏"
+        );
+        assert!(state.undo_fx.is_some(), "还在淡出期就被清掉了");
+
+        state.undo_fx.as_mut().unwrap().age = crate::state::UndoFx::LIFE;
+        assert_eq!(
+            marks(&settle(&mut state, &ctx)),
+            marks(&before),
+            "淡出结束后还留着边框"
+        );
+        assert!(state.undo_fx.is_none(), "寿命到了却没清掉状态");
     }
 
     /// 原版子菜单父项带 `inactive(selected = 0 || selection_l = 0)`：没有选区整条置灰，

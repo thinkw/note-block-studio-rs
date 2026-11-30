@@ -16,10 +16,15 @@ use crate::discovery::{Discovery, DISCOVERY_FILE};
 use crate::frame::{read_json_line, write_json_line};
 use crate::midi::{
     ImportChannelMap, ImportDrumMap, ImportEnhancedOptions, ImportMidiOptions, ImportRangeMode,
-    MidiPlan,
+    ImportSustain, ImportSustainDensity, MidiPlan,
 };
-use crate::op::{CellNote, ExportFormat, Op, Playback, Scope, SelectTarget};
-use crate::outcome::{BarOverview, ChangeReport, Data, ErrorCode, JobInfo, JobStatus, NoteCell, Outcome};
+use crate::op::{
+    BatchField, CellNote, ExportFormat, NoteFilter, NoteView, Op, Playback, Scope, SelectTarget,
+};
+use crate::outcome::{
+    BarOverview, ChangeReport, Data, ErrorCode, JobInfo, JobStatus, LayerInfo, NoteCell, NoteRun,
+    Outcome,
+};
 use crate::server::{ControlServer, ServerConfig};
 use crate::task::{CancelOutcome, JobKind, JobRegistry, SpawnReject};
 use crate::transcribe::TranscribeOptions;
@@ -167,6 +172,7 @@ fn job_data_survives_the_real_wire() {
             protocol: crate::PROTOCOL_VERSION,
             rev: 7,
             song_session: 2,
+            pid: 4242,
         },
     ];
     for data in cases {
@@ -199,6 +205,9 @@ fn midi_import_surface_survives_the_wire() {
     let enhanced = ImportEnhancedOptions {
         enabled: Some(true),
         range_mode: Some(ImportRangeMode::Fold),
+        sustain: Some(ImportSustain::Tracks),
+        sustain_tracks: vec![0, 2],
+        sustain_density: Some(ImportSustainDensity::EveryTick),
         ..Default::default()
     };
     let import = Op::ImportMidi {
@@ -236,6 +245,18 @@ fn midi_import_surface_survives_the_wire() {
     })
     .unwrap();
     assert!(!bare_import.contains("remember"), "{bare_import}");
+    // 回显只出字符串：一份状态同时认两种写法，调用方每次都得先判类型。
+    let written = serde_json::to_string(&Op::InspectMidi {
+        path: "a.mid".to_string(),
+        options: None,
+        enhanced: Some(enhanced.clone()),
+    })
+    .unwrap();
+    assert!(
+        written.contains(r#""sustain":"tracks""#)
+            && written.contains(r#""sustain_density":"every_tick""#),
+        "{written}"
+    );
     // 预检只是把导入算法跑一遍，不该被写操作的闸门拦住。
     assert!(inspect.is_read_only());
     assert!(!import.is_read_only());
@@ -256,6 +277,41 @@ fn midi_import_surface_survives_the_wire() {
     assert_eq!(back, outcome);
 }
 
+/// `sustain` 一个字段收两种写法：已发布的老 bool 和三态字符串。乱写得说得出为什么不行——
+/// `#[serde(untagged)]` 只会吐一句「哪个变体都不匹配」，允许值全藏起来。
+#[test]
+fn sustain_reads_the_old_bool_and_the_new_word() {
+    let read = |raw: &str| -> Result<ImportSustain, String> {
+        serde_json::from_str::<ImportEnhancedOptions>(&format!(
+            r#"{{"enabled":true,"sustain":{raw}}}"#
+        ))
+        .map(|e| e.sustain.expect("字段读到了就该有值"))
+        .map_err(|e| e.to_string())
+    };
+    assert_eq!(read("true").unwrap(), ImportSustain::All);
+    assert_eq!(read("false").unwrap(), ImportSustain::Off);
+    assert_eq!(read(r#""all""#).unwrap(), ImportSustain::All);
+    assert_eq!(read(r#""off""#).unwrap(), ImportSustain::Off);
+    assert_eq!(read(r#""tracks""#).unwrap(), ImportSustain::Tracks);
+
+    let words = read(r#""hold""#).unwrap_err();
+    for name in ["off", "all", "tracks"] {
+        assert!(words.contains(name), "报错没点名 {name}：{words}");
+    }
+    let number = read("1").unwrap_err();
+    assert!(number.contains("true / false"), "报错没说 bool 也算一种写法：{number}");
+
+    // 白名单与密度档是纯加法：不给就不该在回显里多出两个空字段。
+    let bare = ImportEnhancedOptions {
+        enabled: Some(true),
+        ..Default::default()
+    };
+    let text = serde_json::to_string(&bare).unwrap();
+    assert!(
+        !text.contains("sustain_tracks") && !text.contains("sustain_density"),
+        "{text}"
+    );
+}
 /// 拼错的字段名不能读成「这一项没给」：那样回显看起来完全正常、用的却是基线，
 /// 而「导入时少勾了一项」这种事没人能从结果反推出来。所以这几个入参结构体不认未知字段。
 #[test]
@@ -314,7 +370,10 @@ fn read_only_ops_are_the_safe_subset() {
         layer_from: None,
         layer_to: None,
         ticks_per_bar: None,
-        bars: None
+        bars: None,
+        limit: None,
+        max_bytes: None,
+        view: None,
     }
     .is_read_only());
     assert!(Op::JobList.is_read_only());
@@ -333,6 +392,38 @@ fn read_only_ops_are_the_safe_subset() {
     .is_read_only());
 }
 
+/// 断线重发的那份名单判的是「重发一次会不会多出看不见的事」，不是「改不改状态」：
+/// `seek` / `stop` 会改走带但幂等，所以进来；`play` 也幂等不了，响没响过几次只有耳朵知道，
+/// 所以出去。这两个集合以后会各自长，别图省事合成一个。
+#[test]
+fn the_resend_list_adds_seek_and_stop_but_keeps_play_out() {
+    assert!(Op::Playback(Playback::Seek { tick: 12.0 }).is_resend_safe());
+    assert!(Op::Playback(Playback::Stop).is_resend_safe());
+    assert!(
+        Op::GetSnapshot.is_resend_safe(),
+        "只读的那些全都在名单里（它是名单的前半）"
+    );
+    assert!(!Op::Playback(Playback::Play).is_resend_safe());
+    assert!(!Op::Playback(Playback::Pause).is_resend_safe());
+    assert!(!Op::Playback(Playback::SetLoop { enabled: true }).is_resend_safe());
+    assert!(!Op::Save.is_resend_safe());
+    assert!(
+        !Op::SavePath {
+            path: "x.nbs".to_string(),
+            version: None,
+            overwrite: true
+        }
+        .is_resend_safe()
+    );
+    assert!(
+        !Op::ClearSong {
+            expect_rev: None,
+            discard_changes: true
+        }
+        .is_resend_safe()
+    );
+}
+
 /// 小节视图的两端都要过得在线格式上：入参那两个字段是给 AI 填的，`bar_overview` 是
 /// 编辑器拼好、桥接原样转出去的——任何一侧悄悄改名都会变成「参数没了」而不是报错。
 #[test]
@@ -344,9 +435,19 @@ fn the_bar_view_survives_the_wire() {
         layer_to: None,
         ticks_per_bar: Some(12),
         bars: Some([0, 255]),
+        limit: Some(500),
+        max_bytes: Some(8_192),
+        view: Some(NoteView::Runs),
     };
     let text = serde_json::to_string(&op).unwrap();
     assert!(text.contains("\"bars\":[0,255]"), "{text}");
+    // 预算那三个字段也要在字面上留痕：省略时一个键都不占，给了就得是这三个键名。
+    assert!(
+        text.contains("\"limit\":500")
+            && text.contains("\"max_bytes\":8192")
+            && text.contains("\"view\":\"runs\""),
+        "{text}"
+    );
     assert_eq!(serde_json::from_str::<Op>(&text).unwrap(), op);
 
     let data = Data::Notes {
@@ -362,6 +463,7 @@ fn the_bar_view_survives_the_wire() {
         }],
         truncated: false,
         limit: 20_000,
+        total: 1,
         bar_overview: vec![BarOverview {
             bar: 0,
             tick_from: 0,
@@ -373,6 +475,103 @@ fn the_bar_view_survives_the_wire() {
     let text = serde_json::to_string(&data).unwrap();
     assert!(text.contains("\"bar_overview\""), "{text}");
     assert_eq!(serde_json::from_str::<Data>(&text).unwrap(), data);
+
+    // 列式与延音段是两种新形状，桥接端只转手不重拼：标签名必须钉在字面上。
+    let columns = Data::NoteColumns {
+        tick: vec![0, 1],
+        layer: vec![0, 0],
+        instrument: vec![1, 1],
+        key: vec![39, 41],
+        velocity: vec![100, 90],
+        panning: vec![100, 100],
+        pitch: vec![0, -3],
+        out_of_range: vec![false, false],
+        truncated: false,
+        limit: 1_000,
+        total: 2,
+    };
+    let text = serde_json::to_string(&columns).unwrap();
+    assert!(text.starts_with("{\"kind\":\"note_columns\""), "{text}");
+    assert_eq!(serde_json::from_str::<Data>(&text).unwrap(), columns);
+
+    let runs = Data::NoteRuns {
+        runs: vec![NoteRun {
+            layer: 0,
+            instrument: 1,
+            key: 39,
+            tick_from: 0,
+            tick_to: 3,
+            cells: 4,
+            velocity_from: 100,
+            velocity_to: 80,
+        }],
+        truncated: true,
+        limit: 1,
+        total_runs: 9,
+        total_cells: 40,
+    };
+    let text = serde_json::to_string(&runs).unwrap();
+    assert!(text.starts_with("{\"kind\":\"note_runs\""), "{text}");
+    assert_eq!(serde_json::from_str::<Data>(&text).unwrap(), runs);
+}
+
+/// 图层这一面两端都在 wire 上：`get_layers` 的区间是外部调用方填的，`layer` 回声是
+/// 编辑器拼好、桥接原样转出去的。顺带钉住向后兼容——老客户端发的还是不带字段的
+/// `{"kind":"get_layers"}`，那一版没有区间，读回来必须等于「省略 = 全表」而不是报错。
+#[test]
+fn the_layer_surface_survives_the_wire() {
+    let ranged = Op::GetLayers {
+        layer_from: Some(34),
+        layer_to: Some(37),
+    };
+    let text = serde_json::to_string(&ranged).unwrap();
+    assert!(text.contains("\"layer_from\":34"), "{text}");
+    assert_eq!(serde_json::from_str::<Op>(&text).unwrap(), ranged);
+
+    let legacy: Op = serde_json::from_str(r#"{"kind":"get_layers"}"#).unwrap();
+    assert_eq!(legacy, Op::GetLayers { layer_from: None, layer_to: None }, "老形状要读成省略");
+    // 省略两头时不该多发两个 null 字段：那是「给了但没值」，和省略不是一回事。
+    let bare = serde_json::to_string(&legacy).unwrap();
+    assert!(!bare.contains("layer_from") && !bare.contains("layer_to"), "{bare}");
+
+    let echo = Data::Layer {
+        layer: LayerInfo {
+            index: 34,
+            name: "旋律".to_string(),
+            volume: 70,
+            stereo: 100,
+            lock: "normal".to_string(),
+            effectively_locked: false,
+            notes: 992,
+        },
+    };
+    let text = serde_json::to_string(&echo).unwrap();
+    assert!(text.contains("\"kind\":\"layer\""), "{text}");
+    assert_eq!(serde_json::from_str::<Data>(&text).unwrap(), echo);
+}
+
+/// 身份这一格要钉在字面上：桥接把 `Data` 原样转手，改名不会报错，只会让人拿不到。
+/// 同机开好几个编辑器时，`pid` 是唯一不会说谎的那个——`path` 另存就变，
+/// `song_session` 只跟着整首替换走，两个都认不出「刚才答话的是哪个进程」。
+#[test]
+fn the_pid_says_which_process_answered() {
+    let pong = Data::Pong {
+        app_version: "0.1.0".to_string(),
+        protocol: crate::PROTOCOL_VERSION,
+        rev: 7,
+        song_session: 2,
+        pid: 4242,
+    };
+    let text = serde_json::to_string(&pong).unwrap();
+    assert!(text.contains("\"pid\":4242"), "{text}");
+    assert_eq!(serde_json::from_str::<Data>(&text).unwrap(), pong);
+
+    // 旧编辑器不回这一格：要读成 0（= 对面没说），不能因为少一个字段把整份回执判死。
+    let legacy = r#"{"kind":"pong","app_version":"0.1.0","protocol":2,"rev":7,"song_session":2}"#;
+    match serde_json::from_str::<Data>(legacy).unwrap() {
+        Data::Pong { pid, .. } => assert_eq!(pid, 0, "缺 pid 的旧帧该读成「没说」"),
+        other => panic!("形状不对: {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------- 帧
@@ -436,6 +635,9 @@ fn inbox_preserves_the_optional_tab_envelope() {
             layer_to: None,
             ticks_per_bar: None,
             bars: None,
+            limit: None,
+            max_bytes: None,
+            view: None,
         },
         Some(tab),
     );
@@ -774,6 +976,7 @@ fn fake_main_thread(inbox: Inbox, stop: Arc<AtomicBool>) -> std::thread::JoinHan
                         protocol: crate::PROTOCOL_VERSION,
                         rev: 42,
                         song_session: 9,
+                        pid: 4242,
                     },
                     report(42),
                 ),
@@ -1219,4 +1422,153 @@ fn a_dropped_link_says_closed_instead_of_bad_reply() {
         "连接断了要说成「断了」，报成 BadReply 会把人支去改参数：{out:?}"
     );
     server.join().unwrap();
+}
+
+/// `remove_cells` 现在有两种说法：逐格的 `cells`（老那条）和按范围 + 条件。
+/// 老帧必须照旧解得开，新帧省略的那一半不能占字节——否则旧服务端会以为要点名格子。
+#[test]
+fn remove_cells_takes_named_cells_or_a_range() {
+    let legacy = r#"{"kind":"remove_cells","cells":[[4,1]],"label":null}"#;
+    let Op::RemoveCells {
+        cells, scope, filter, ..
+    } = serde_json::from_str::<Op>(legacy).expect("老帧解不开就是断了兼容")
+    else {
+        panic!("kind 认得不对");
+    };
+    assert_eq!(cells, vec![(4, 1)]);
+    assert_eq!(scope, None, "没给范围就是逐格那一支");
+    assert_eq!(filter, None);
+
+    let ranged = Op::RemoveCells {
+        cells: vec![],
+        scope: Some(Scope::Rect {
+            tick_from: 0,
+            layer_from: 0,
+            tick_to: 31,
+            layer_to: 2,
+        }),
+        filter: Some(NoteFilter {
+            instrument: Some(3),
+            velocity_max: Some(20),
+            outside_mc_range: Some(true),
+            ..Default::default()
+        }),
+        label: None,
+        expect_rev: Some(7),
+    };
+    let text = serde_json::to_string(&ranged).unwrap();
+    assert!(
+        text.contains(r#""scope":{"scope":"rect""#) && text.contains(r#""tick_to":31"#),
+        "范围要按 rect 那套上线，和 batch_field / transpose 同一个形状：{text}"
+    );
+    assert!(
+        text.contains(r#""instrument":3"#)
+            && text.contains(r#""velocity_max":20"#)
+            && text.contains(r#""outside_mc_range":true"#),
+        "条件要带字段名，光一串数说不清是哪一条：{text}"
+    );
+    assert!(
+        !text.contains(r#""cells""#),
+        "空 cells 不该占字节，否则旧服务端以为要点名格子：{text}"
+    );
+    assert_eq!(serde_json::from_str::<Op>(&text).unwrap(), ranged);
+}
+
+/// `batch_field` 现在有两种数形：老帧只带 `value`，新帧可以只带 `values` 那张档位表。
+/// 两头都得解得开——`value` 从 `i32` 变成 `Option<i32>` 时漏掉 default，
+/// 现网那些「只写一个数」的调用会当场报缺字段；漏掉 skip 则每帧都多背两格空字段。
+#[test]
+fn batch_field_takes_one_number_or_a_step_table() {
+    let legacy =
+        r#"{"kind":"batch_field","field":"velocity","mode":"set","value":20,"scope":{"scope":"all"}}"#;
+    let Op::BatchField {
+        mode,
+        value,
+        values,
+        ..
+    } = serde_json::from_str::<Op>(legacy).expect("老帧解不开就是断了兼容")
+    else {
+        panic!("kind 认得不对");
+    };
+    assert_eq!(mode, "set");
+    assert_eq!(value, Some(20));
+    assert_eq!(values, None);
+
+    let stepped = r#"{"kind":"batch_field","field":"velocity","mode":"run","values":[20,40,60],"scope":{"scope":"rect","tick_from":0,"layer_from":0,"tick_to":31,"layer_to":1}}"#;
+    let Op::BatchField {
+        mode,
+        value,
+        values,
+        scope,
+        ..
+    } = serde_json::from_str::<Op>(stepped).expect("档位表那一支解不开")
+    else {
+        panic!("kind 认得不对");
+    };
+    assert_eq!(mode, "run");
+    assert_eq!(value, None, "没写 value 就是没给，不该当成 0");
+    assert_eq!(values, Some(vec![20, 40, 60]));
+    assert!(
+        matches!(scope, Scope::Rect { tick_to: 31, .. }),
+        "范围还是那套 rect：{scope:?}"
+    );
+    assert!(
+        !serde_json::to_string(&Op::BatchField {
+            field: BatchField::Velocity,
+            mode: "run".into(),
+            value: None,
+            values: Some(vec![20]),
+            scope: Scope::All,
+            label: None,
+            expect_rev: None,
+        })
+        .unwrap()
+        .contains(r#""value""#),
+        "没给的那一份不该占字节"
+    );
+}
+
+/// 条件本身是协议层的东西，语义在这里钉住：`outside_mc_range` 是唯一那条两方向的
+/// （低于下界**或**高于上界），写成单段区间那种比较就会只删偏低的那些。
+#[test]
+fn note_filter_matches_are_anded_and_outside_is_two_directions() {
+    let mc = (33u8, 57u8);
+    assert!(NoteFilter::default().is_unrestricted());
+    assert!(
+        !NoteFilter {
+            velocity_max: Some(20),
+            ..Default::default()
+        }
+        .is_unrestricted(),
+        "设了一条就不算没限制"
+    );
+
+    let outside = NoteFilter {
+        outside_mc_range: Some(true),
+        ..Default::default()
+    };
+    assert!(outside.matches(1, 20, 100, mc), "偏低该命中");
+    assert!(outside.matches(1, 70, 100, mc), "偏高也该命中");
+    assert!(
+        !outside.matches(1, 45, 100, mc),
+        "域内那颗不该被当成「超出」"
+    );
+
+    let both = NoteFilter {
+        instrument: Some(1),
+        key_from: Some(40),
+        key_to: Some(50),
+        velocity_min: Some(10),
+        velocity_max: Some(30),
+        ..Default::default()
+    };
+    assert!(both.matches(1, 45, 20, mc));
+    for (instrument, key, velocity) in [(2, 45, 20), (1, 39, 20), (1, 51, 20), (1, 45, 9)] {
+        assert!(
+            !both.matches(instrument, key, velocity, mc),
+            "条件之间是「与」：instrument={instrument} key={key} velocity={velocity} 不该命中"
+        );
+    }
+    // 边界都含：闭区间写成人话最容易读反的那一头。
+    assert!(both.matches(1, 40, 30, mc));
 }

@@ -60,6 +60,31 @@ IDE 配置里要填的是**后者的绝对路径**，机器上只留一份，别
 连不上只有三种原因，报错会说是哪一种：编辑器没起、编辑器没答应（没写发现文件）、目录算错。
 第三种用 `--config-dir <目录>` 顶掉，或者干脆 `--port <端口> --token <令牌>` 直连（令牌就在这份文件里）。
 
+### 这一答到底是哪个编辑器说的
+
+同机开着好几个窗口、或发现文件是上一个实例留下的时候，「连错人」比「连不上」更难看出来——
+回执照样 `ok`，只是答的不是心里那个工程。身份有两格，各管一半：
+
+- **认文件**看 `get_snapshot` 的 `path`：那是完整路径，另存之后跟着变，还没存过的工程是 `null`；
+- **认进程**看 `pid`——`ping` 的 `pong` 和 `snapshot` 都带，值是**答话那一个编辑器**的进程号，不是桥接自己的。
+
+`server_info` 把「桥接以为」和「谁真的答了」并排摆出来：
+
+```json
+{"instance": {"source": "discovery", "port": 54321, "editor_pid": 18296, "discovery_pid": 18296,
+              "same": true, "started_unix": 1760000000, "app": "nbs-rust"}}
+```
+
+- `source`：`discovery` = 端口是从发现文件读的；`direct` = `--port/--token` 直连，没有文件可翻；
+  `none` = 那份目录里翻不到发现文件（这一问也就没连上，`ok` 必是 false）。
+- `same`：`editor_pid == discovery_pid`。`false` 就是说这个端口后面坐的**不是**文件里记的那个进程——
+  这一答的 `path` 别信，先让人确认是哪个窗口。任一边缺值时是 `null`，那是「没法判」，不是「对不上」。
+- 令牌不在这一格里，也不会出现在任何回执里。
+
+两个容易当成身份、其实不是的东西：`song_session` 只在整首替换（新建 / 载入 / 导入）时推进，**另存成别的文件不动它**；
+`open_window` 是程序窗里面摊开的面板或模态窗（`SongInfo`、`settings`…），关掉就是 `null`，跟「哪个工程的哪个窗口」无关。
+旧版编辑器不回 `pid`，读进来是 `0`，意思是「对面没说」，不是进程号 0。
+
 ## 5. 不开 IDE 也能问一句：一次性命令行
 
 桥接除了当 stdio 服务，还能一条一条直接调，脚本不用写握手：
@@ -67,6 +92,7 @@ IDE 配置里要填的是**后者的绝对路径**，机器上只留一份，别
 ```bash
 nbs-mcp --call get_snapshot
 nbs-mcp --call get_notes '{"tick_from":0,"tick_to":31}' --json
+nbs-mcp --call get_notes '{"view":"runs","limit":200}' --json
 nbs-mcp --call clear_song '{"discard_changes":true}'
 nbs-mcp --call set_notes '{"cells":[{"tick":0,"layer":0,"instrument":0,"key":"C4"}]}'
 ```
@@ -112,7 +138,30 @@ MCP 那一侧的 `isError`：**两层里任何一层答「不」，`isError` 都
 
 每条写操作的回执都带 `report`：`rev`、`cells_changed`、`layers_changed`、`meta_changed`、`dirty`、`history_len`。
 `cells_changed` 可能小于你给的条数——写下去和原来一样的格子不算改动。
+图层这一面按「谁改的谁回声」给数据：`layer_update` 只回 `data.layer`（`kind:"layer"`，被改的那一层），
+是哪一层写在 `report.message` 里；整张表只在 `get_layers`，层多时给它 `layer_from / layer_to`
+（层号闭区间，越界或反向回 `out_of_range`，回的是哪一段写在 message 里）。省略两头才是全表——
+整张表的字节随层数走，八十层的工程一次读回相当于一大批没人逐行看的数字。
+
 `open_file` / `import_midi` 是整首替换，撤销历史一起清空，算不出差量，所以这两条的 `cells_changed` / `layers_changed` 是**新工程的规模**（几个音符、几层）；`song_session` 同时加一，用它判断「工程被换过」比看数字更直接。
+
+### 读音符的额度（`get_notes`）
+
+一次 `get_notes` 默认最多回 **1000 格**、约 **128 KiB**，两个额度谁先掐住算谁，回执 message 会说这一趟是被
+`limit` 还是 `max_bytes` 定的。要更多就点名：`limit` 硬上限 20000，`max_bytes` 硬上限 1 MiB——给得比硬上限大不报错，
+会被压回上限并在 message 里明说压回了，所以「我要全部」不会变成「那就都给我」。
+截断时 `data.truncated` 是 true，**`total` 始终是区间内真实条数**（不是回给你的条数），所以「还差多少」看得境况，别把截断当整首。
+回给你的顺序是 tick 升序、同 tick 按层升序，截断切在中间，所以续读请用**把区间切小**（按 tick 段或按层段）的方式分段问，别拿最后一条的 tick 当下一起点——那一 tick 上层号更大的格子会被跳过。
+
+三种形态按用途选，`view` 省略就是 `cells`：
+
+- `cells`：逐格数组（`tick/layer/instrument/key/velocity/panning/pitch`），要精确改哪一格时用；也是唯一会给**小节文字视图**（`bar_overview`）的形态，`bars` / `ticks_per_bar` 只在它上面出文字，别的形态里这两个参数只用来定区间。
+- `columns`：同一批数据拆成 8 根等长数组（`tick/layer/instrument/key/velocity/panning/pitch/out_of_range`），逐格等价、按数组对齐读，折算每格字节约是 `cells` 的三成，适合整段过一遍；条数额度跟 `cells` 同一个。
+- `runs`：按段汇总（层、乐器、音高、起止 tick、格数、力度起止）——**同层同乐器同音高且 tick 连续就并成一段**，力度记成起止两个数，所以一条渐音是一段而不是十几段。摸谱面结构用它最省，上限管的是段数（`total_runs` / `total_cells` 给全量的段数和格数，`truncated` 只说明段被切过）。
+
+字节额度是按形态估的（`cells` 每条约 112 字节、`columns` 折算每格约 33、`runs` 每段约 128），估的是 JSON 字节的量级，
+真实大小随数值位数上下浮动，所以额度是「这一趟别撑爆上下文」的闸门，不是精确配额。想先摸底就 `get_snapshot`
+（`total_blocks` / `song_length` / `layer_count`）或 `get_notes` 的 `runs`，别一上来读整首。
 
 ## 7. 闸门：不带就等于不认错
 
@@ -140,9 +189,57 @@ MCP 那一侧的 `isError`：**两层里任何一层答「不」，`isError` 都
 - `tick` / `layer` 都从 0 起算，和 `.nbs` 文件一致；
 - `key` 是 0..=87 的键号，**也收音名**：`45` 与 `"F#4"` 等价，`"C4"`、`"Bb4"`、`"F♯3"` 都认。等音异名（`"Cb4"`、`"B#3"`）和不写八度（`"C"`）会被拒而不是被猜——它们在键盘上没有唯一位置；
 - Minecraft 原生只播 33..=57。`get_instruments` 的回执里带 `mc_key_range`，就是编辑器判 `out_of_range` 用的同一对数；超出范围的音符会照写，但会标出来，导出后是静音音符盒；
-- `instrument` 先问 `get_instruments` 再写：内置 0..=19，自定义从 20 起，随手写个不存在的号会得到 `bad_argument`；
+- `instrument` 先问 `get_instruments` 再写：内置 0..=19，自定义从 20 起，随手写个不存在的号会得到 `out_of_range`；
 - `velocity` 省略取 100，`panning` 省略取 100（中央），`pitch`（音分）省略取 0；
 - 一次 `set_notes` = 一次撤销，整批先校验后落笔，要么全成要么全不动。
+
+### 按范围删（`remove_cells`）
+
+摘格子有两种说法，**二选一**：逐格点名 `cells`，或给一个 `scope` 让服务端自己去挑里面已有的音符。两份同时给是 `bad_argument`——到底听哪份不清楚。
+
+```bash
+nbs-mcp --call remove_cells '{"cells":[{"tick":4,"layer":1}]}'
+nbs-mcp --call remove_cells '{"scope":{"scope":"rect","tick_from":0,"layer_from":0,"tick_to":31,"layer_to":3},"filter":{"velocity_max":20}}'
+nbs-mcp --call remove_cells '{"scope":{"scope":"all"},"filter":{"outside_mc_range":true}}'
+```
+
+`scope` 的形状和 `batch_field` / `transpose` 用的完全一样（`{"scope":"all"}` 或 `{"scope":"rect", 四个边界}`，`to` 必须不小于 `from`）。这里只认 `all` / `rect`：`selection` 会当场拒——浮动选区里的音符**已经离开网格**了，那是「摘出来待放回去」的一批，放回去用 `place_selection`（或 `select target=none`），不是删网格上的格子。
+
+`filter` 只在给了 `scope` 时有意义（配逐格 `cells` 同样会被拒，因为逐格点名的东西没有可筛的余地）。字段是 `instrument` / `key_from` / `key_to` / `velocity_min` / `velocity_max` / `outside_mc_range`，省略的那条不设限，**都成立才算命中**（与，不是或）。`outside_mc_range: true` 是唯一一条两方向的：键号低于 33 **或** 高于 57 都算——这正是导出前最常清的那批静音音符盒，用 `key_from` / `key_to` 那种单段区间表达不了（`false` 会被拒，那是「不设限」的另一种写法，请省掉）。
+
+回执把三个数分开报，因为它们是三件事：
+
+```
+remove_cells ok ... "ticks 0..=31 x layers 0..=3 (filter velocity 0..=20): 5 matched, 4 removed, skipped 1 notes on locked layers"
+```
+
+- `matched` = 范围里符合条件的格子，含锁定层上那些**没敢动**的；
+- `removed` = 真从网格上下来的，`report.cells_changed` 就是它；
+- 锁定层那一份只报数、不动手，要清就先 `layer_update` 解锁。
+
+一格都没命中时**不开事务**：`rev` 不推进、撤销表多不出空条目，回执会说「范围内扫了几格、没有一格符合条件」。条件里的数会先验一遍——不存在的音色（`out_of_range`）、上下界反了、力度写得比模型上限还大（`>100`），都当场拒掉，不会退化成一句「命中 0 格」让笔误看起来像「这段本来就没东西」。命中数超过一次调用的 50000 格上限同样要分批（`bad_argument`，会说给了多少）。
+
+### 按段铺包络（`batch_field` 的 `mode=run`）
+
+`mode=set / add` 说的是「一个数」，`mode=run` 说的是「一条线」：给一张档位表，段里第 1、2、3… 格
+分别取 `values[0] / values[1] / values[2]`，一次调用铺完整条渐强／渐弱线，不用把坐标抄成几百个 `cells`。
+
+```bash
+nbs-mcp --call batch_field '{"field":"velocity","mode":"run","values":[20,40,60,80,100],"scope":{"scope":"rect","tick_from":0,"layer_from":0,"tick_to":31,"layer_to":1}}'
+```
+
+- **段就是 `get_notes` 的 `view=runs` 说的那一段**（同层、同乐器、同音高、tick 连续）。先问一遍
+  `{"view":"runs"}` 再照那个形状写，读到的和写进去的是同一批格子——两边共用一份切段代码，
+  不会各算各的；
+- **每换一段重新从表头起**，比表长的段沿用最后一档；回执会说清「几格是靠复用填的」，
+  免得人以为表被谁截断了；
+- **隔 tick 的音各成一段**，所以那种「稀疏的线」只会吃到第一档。这不是漏格子，是按段铺的口径本身；
+  要一条连续的线，先把它填密，或者逐格点名改用 `set_notes`；
+- `run` 只认 `scope=all / rect`：浮动选区里的音符已经离开网格，没有「段内第几格」可数；
+- `value` 与 `values` 二选一——`run` 只吃 `values`，`set / add` 只吃 `value`。两份同时给、
+  或该给的那一份没给，都在动网格之前拒掉，不留「铺到一半」的工程；
+- 锁定层照旧**跳过**并单独报数。范围、段数、铺开落在哪一段 tick 都复述在回执里，
+  因为「第几格取了哪一档」这件事没有范围就没法校验。
 
 音名↔键号那张表是**从 A 起**的（`A0=0`、`B0=1`、`C1=2`…，八度号跟着 NBS 惯例走），别按「C0=0」心算：
 按 C 起算会把 sol/la/si 那一档整体低半音，而写进去和读回来用的是同一张表，所以两头都对得上、只有耳朵能发现。
@@ -158,6 +255,7 @@ MCP 那一侧的 `isError`：**两层里任何一层答「不」，`isError` 都
   按小节读旋律就 `nbs-mcp --call get_notes '{"bars":[0,3]}' --json`，
   回执的 `data.bar_overview` 每节一行 `tick:音名(音色)`（音名由状态栏同一张表生成，不用自己把键号心算回去）；
   想换宽度加 `ticks_per_bar`（可与 `bars` 同给），一次最多 256 节，`bars` 与 `tick_from` / `tick_to` 互斥；
+  这份文字视图只长在 `view=cells`（默认那档）上——`columns` / `runs` 里这两个参数只用来定区间，回执会说一句；
 - **`play` 的落点**：从当前播放头起播；播放头已经到或越过曲尾时先归零，回执说一句「已归零」。
   需要显式起点就先 `seek` 再 `play`；
 - `pause` 留住播放头，`stop` 把播放头送回 0，`seek` 的 tick 可以是小数（落在两格之间）；
@@ -180,6 +278,22 @@ nbs-mcp --call import_midi '{"path":"D:/songs/jazz.mid","discard_changes":true}'
 - `enhanced` 是窗上那套延音 / 拆声部 / 去重 / 越界配器。只给子字段却不给 `enabled: true` 会被拒——你以为在调延音，实际走的是传统路径，那才是最难查的一种没生效。越界替换表 `substitutes` 只覆盖内置 0..=19，给一行就整行替换出厂那一行。
 - `remember: true` 是这条链上唯一会动用户长期设置的开关：把这次的映射写回 GM 表并存进偏好，等于替人点了窗上那个「记住」。省略就是 false，想改一次而不留痕就别给。
 - `precision` 收 0 / 1 / 3 / 7，对应窗上 1 / 2 / 4 / 8 倍；它同时决定 tick 密度，同一份文件 8 倍比 1 倍长四倍。
+
+### 延音那一族（`sustain` / `sustain_tracks` / `sustain_density`）
+
+延音 = 把一条长音按该乐器的**实测余音**重敲成多颗，而不是每 tick 铺一块。窗上是三档单选，这条面也照三档给：
+
+```bash
+nbs-mcp --call inspect_midi '{"path":"D:/songs/strings.mid","enhanced":{"enabled":true,"sustain":"tracks","sustain_tracks":[0]}}' --json
+```
+
+- `sustain` 收 `"off"` / `"all"` / `"tracks"`；**老写法 `true` / `false` 仍然认**（等于 `all` / `off`），但回执里只会出字符串那一种——一份回声同时认两种写法，调用方每次都得先判类型。
+- `tracks` = 只重敲 `sustain_tracks` 列出的轨。白名单存的是 **MIDI 轨下标**，和预检回执 `tracks[].index` 同一套编号；`sustain_candidates` 是界面那一页按时值筛出的候选（同一个函数算的），照着填就行。候选只是提示：不在里面的轨号仍是合法输入，只是那轨音短，大概敲不出第二下。
+- 四种「写了等于没写」的组合当场拒：`sustain = tracks` 而白名单是空的（一颗都不会重敲）、白名单给了但 `sustain` 不是 `tracks`（整份被跳过）、轨号超出这个文件的轨数、以及延音一族（`sustain_tracks` / `sustain_fade` / `sustain_density`）任何一项配 `sustain = off`。理由和拼错字段名同一类：结果看着正常，实际什么都没变。
+- `sustain_density` 是重敲排多密：`measured`（省略时的默认，也就是老行为）按实测余音换算间隔，`every_tick` 每 tick 一块（和 Miau 的步长对齐）。**它改变的是落在哪些 tick**，预检的 `notes`、导入后的 `get_notes` 都数得出差别；只有当换算出的间隔本来就是 1 格时两档才相同。
+- 白名单会排序去重后回显（`[1,0,1]` 回来是 `[0,1]`）——它是个集合，不是顺序有意的列表。
+- 这一切都以 `applied_enhanced` 的回声为准：预演一次、照着导一次，两份回声应当逐字段相同，不同就是该修的 bug。
+
 
 ## 11. 音频转 MIDI：许可、环境，和一条必须点名的交付路径
 
@@ -256,12 +370,17 @@ nbs-mcp --call import_midi '{"path":"D:/out/take.mid","discard_changes":true}'
    留着它，下一问先读到的是上一问那张过期回执（旧 `rev`、旧计数），看着像答对了其实答的是过去的事；
    更坏的一版是那一答压根没来，于是每问都慢到等满 45s。
 2. 下一问从新握手开始重连。
-3. **只有只读工具会自动重发一次**。只读 = `Op::is_read_only()` 那 13 条，对应工具名：
-   `ping`、`list_actions`、`get_snapshot`、`get_notes`、`get_layers`、`get_selection`、
-   `get_instruments`、`get_diagnostics`、`get_history`、`list_tabs`、`job_status`、`job_list`、`inspect_midi`。
+3. **只有「重发不会多出副作用」那一类会自动重发一次**。这一份名单是 `Op::is_resend_safe()`：
+   只读的那 13 条（`ping`、`list_actions`、`get_snapshot`、`get_notes`、`get_layers`、`get_selection`、
+   `get_instruments`、`get_diagnostics`、`get_history`、`list_tabs`、`job_status`、`job_list`、`inspect_midi`）
+   **外加 `seek` 和 `stop`**——它们碰走带，但落的是绝对位置、或本来就该停着，重发一次和发一次一样。
    重发之后拿到的是新连接上现算的答案，`rev` 也是那时的；桥接会往 stderr 写一行「断过一次」，日志里翻得到。
-4. **写操作绝不自动重发**：请求可能已经落进主线程的收件箱了，重发一遍就是改两回。
-   这种失败回的是 `transport`，文案会点名「没有替你重发」，并让你先用 `get_snapshot` 对一眼 `rev` 和变更量再决定要不要重放。
+4. **写操作和起播绝不自动重发**：请求可能已经落进主线程的收件箱了，重发一遍就是改两回。
+   `play` 也在这条里（它同样可能已经落过一次：重发是把人正听着的播放从头冲一遍，而「响过几次」回执里看不见），
+   `pause` / `set_loop` 一起留在名单外——桥接不知道服务端此刻的走带状态，要不要重来该由调用方判断。
+   这种失败回的是 `transport`，文案会点名「没有替你重发」，并让你先 `get_history` 读 `undo_label`：
+   这一笔真生效的话它就是撤销列表第一条的 label（`set_notes` 那批写的 label，没写则是默认那句），
+   紧接着的 `rev` 也该比上一次回执大；落盘那一类直接看产物文件在不在。两个都对不上才是「没落下来」，那时重放才安全。
    连接照样重建好了，下一问站在新的那条上。
 
 `server_info` 现在当场敲一次 `ping` 再答，分两格：`bridge` 那格是桥接自己（不用编辑器在场也答得出），
@@ -284,7 +403,53 @@ nbs-mcp --call import_midi '{"path":"D:/out/take.mid","discard_changes":true}'
 3. 路径对不上就 `--config-dir`，或者从 `control.json` 里取端口和令牌走 `--port` / `--token`；
 4. 连上了但一条都调不动：看 `error.code`，`modal_open` / `window_open` 是界面挡着，`not_allowed` 是闸门没开；
 5. 失败的是 `transport` 而不是 `error.code`：那是桥接这一层没送到，跟参数无关，别去改 JSON。
-   「放着不动一段时间之后全失败」就是这一类，见 §13——读操作桥接自己会重连重发，写操作要你先对一眼 `rev`；
-6. IDE 侧看不到工具：确认 `command` 指向的是 `nbs-mcp`，不是 `nbs-rust`。
+   「放着不动一段时间之后全失败」就是这一类，见 §13——读操作和 `seek` / `stop` 桥接自己会重连重发，
+   写操作与 `play` 不重发，要你先拿 `get_history` 的 `undo_label` 确认这一笔落没落，再决定要不要重放；
+6. IDE 侧看不到工具：确认 `command` 指向的是 `nbs-mcp`，不是 `nbs-rust`；
+7. 「参数少写了一个字段，回执却成功」这条路已经堵上：MCP 每条工具的顶层入参都声明
+   `additionalProperties: false`，多给或拼错的字段名当场拒，报错里点名是哪个字段、合法的是哪些。
+   `--call` 那一行还会替你补上工具名和 `--dump-tools <工具>`。
+   管的只是**顶层入参**：`tab` / `options` / `meta` 这些来自线协议、嵌在 `$defs` 里的结构照各自的默认值走，
+   那套形状要留给协议前后兼容，不适合收紧。
 
 日志和给人说的话一律走 stderr，stdout 只放协议字节和脚本要的产物——所以「IDE 里配置没生效，直接跑一下看看」这件事在 `--call` 上是能做的。
+
+## 15. 编译时 `failed to remove file nbs-mcp.exe`
+
+症状：`cargo build --release` 到最后一个 crate 报
+
+```
+error: failed to remove file `D:\develop\...\target\release\nbs-mcp.exe`
+Caused by: 拒绝访问。 (os error 5)
+```
+
+而且同一次构建里 `nbs-rust.exe` 已经换掉了——只有这一个删不动。
+
+**这不是调用失败，是文件占用**：Windows 上正在跑的 exe 镜像不让删也不让覆盖，cargo 只能先删后写。
+持锁的是那条**还在跑的 `nbs-mcp.exe` 进程**，它的父进程是 IDE 的会话 worker，不是 nbs-rs 编辑器。
+
+两件事因此管不着它：
+
+- 编辑器里取消勾选「启用外部控制」——那停的是**编辑器进程内**的 TCP 服务端，桥接是另一个进程；
+- 关掉编辑器窗口——桥接退出只看 stdin 有没有被客户端关掉（`serve` 在等 `waiting()`），编辑器在不在它不管。
+
+IDE 里把这条 MCP 服务关掉通常会杀掉进程；但**配置开关不保证回收已经派生出来的那一条**，
+所以残留的桥接会一直占着，直到那个会话或 worker 退出。
+
+先认出是哪条（它的命令行就是被锁的那份路径）：
+
+```
+tasklist | findstr /i nbs-mcp
+wmic process where "name='nbs-mcp.exe'" get ProcessId,ParentProcessId,CreationDate,CommandLine /format:list
+```
+
+按打扰从小到大三条路：
+
+1. `taskkill /PID <那条> /F`。桥接不存任何状态，回执都是当场问编辑器要的；IDE 里重新启用会拉一条新的。
+2. 把 IDE 的 MCP `command` 指到 `target` 目录**之外**的一份副本（发布后拷过去），
+   以后 cargo 怎么写 `target/release` 都不会和它抢同一个镜像。
+3. 开发期换输出目录：`cargo build --release --target-dir target-dev`。
+
+这是 §13 那轮口径带来的代价，不是缺陷：那一轮特意让「开局连不上也照样把服务起来」，
+就是为了不再逼你重启 IDE；常驻就意味着一直占着自己那份 exe。
+以前 IDE 比编辑器先启动时它会 `exit(2)`，反倒不占锁——同一件事换了两面。

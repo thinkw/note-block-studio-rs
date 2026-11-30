@@ -17,7 +17,10 @@ use crate::theme::{Theme, ThemeKind};
 use crate::tr;
 
 pub fn show_windows(state: &mut EditorState, ctx: &Context) {
-    show_modal(state, ctx);
+    // 一次按键只该关掉最上面那一层：模态框压着窗口时这一下归模态框，窗口留着等下一次。
+    let esc = escape_pressed(state, ctx);
+    let modal_up = !state.modals.items.is_empty();
+    show_modal(state, ctx, esc && modal_up);
     let Some(kind) = state.window.clone() else {
         return;
     };
@@ -82,6 +85,8 @@ pub fn show_windows(state: &mut EditorState, ctx: &Context) {
         WindowKind::MaestroExport => 600.0,
         // 端口自加：Fractal 机体投影，选项一行比节目单多，同样 600。
         WindowKind::FractalExport => 600.0,
+        // 端口自加：自家 20Hz 直轨布局，报告行数与 Fractal 相近。
+        WindowKind::HalfTickExport => 600.0,
         // 端口自加：编码唱片数据箱，选项只有三行，清单和 Fractal 一样长，同样 600。
         WindowKind::DiscChestExport => 600.0,
         // 原版 `draw_window(x1, y1, x1 + 490, y1 + 450)`。
@@ -132,7 +137,7 @@ pub fn show_windows(state: &mut EditorState, ctx: &Context) {
         ))
         .default_width(default_width)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| match &kind {
+        .show(ctx, |ui| scroll_body(ui, |ui| match &kind {
             WindowKind::SongInfo => song_info(state, ui, false),
             WindowKind::SongInfoEdit => song_info(state, ui, true),
             WindowKind::Properties => properties(state, ui),
@@ -163,15 +168,16 @@ pub fn show_windows(state: &mut EditorState, ctx: &Context) {
             WindowKind::AudioExport => audio_export_window(state, ui),
             WindowKind::AudioSettings => audio_settings_window(state, ui),
             WindowKind::MidiImport => midi_import_window(state, ui),
-            WindowKind::Transcription => {
-                egui::ScrollArea::vertical().max_height(650.0).show(ui, |ui| crate::transcription::show(state, ui));
-            }
+            // 这扇以前自带一条 `max_height(650)` 的滚动区：比小屏幕还高时会套两层滚动，
+            // 现在统一交给外层的 `scroll_body` 按屏幕高度夹。
+            WindowKind::Transcription => crate::transcription::show(state, ui),
             WindowKind::MidiDevices => midi_devices_window(state, ui),
             WindowKind::SoundImport => sound_import_window(state, ui),
             WindowKind::SchematicExport => schematic_export_window(state, ui),
             WindowKind::TrackExport => track_export_window(state, ui),
             WindowKind::MaestroExport => maestro_export_window(state, ui),
             WindowKind::FractalExport => fractal_export_window(state, ui),
+            WindowKind::HalfTickExport => half_tick_export_window(state, ui),
             WindowKind::DiscChestExport => disc_chest_export_window(state, ui),
             WindowKind::DatapackExport => datapack_export_window(state, ui),
             WindowKind::PngExport => png_export_window(state, ui),
@@ -187,7 +193,11 @@ pub fn show_windows(state: &mut EditorState, ctx: &Context) {
             WindowKind::SetAccent => set_accent_window(state, ui),
             // Greeting 在上面已提前 return，这个分支实际到不了。
             WindowKind::Greeting => {}
-        });
+        }));
+    if esc && !modal_up && !handles_escape_itself(&kind) {
+        // 等价于点右上角的叉：走下面同一条收尾，不另开一路关闭。
+        open = false;
+    }
     if !open {
         if kind == WindowKind::MidiImport && state.transcription.import_from_preview {
             state.emit(Command::MidiImportCancel);
@@ -197,10 +207,69 @@ pub fn show_windows(state: &mut EditorState, ctx: &Context) {
     }
 }
 
+/// 内容比屏幕高的窗口得能滚。egui 的 `Window` 出厂不带滚动区（`Window::scroll` 默认是
+/// `ScrollArea::neither()`），`Resize` 只把外框夹进屏幕，多出来那截既看不见也点不到——
+/// 20Hz 导出窗的报告一长，底部的「关闭」和右上角的叉就一起摸不着了（用户反馈）。
+///
+/// 不能无条件套滚动区：`Resize` 记账的是「内容 ui 上报的高」（resize.rs:315），而
+/// ScrollArea 上报的是 `min(可用高, 内容高)`（scroll_area.rs:933），可用高又来自上一帧的窗高——
+/// 一条自我引用的不动点，会把窗高压住一截。实测 Aqua compat 窗因此矮 4px、底部余量从
+/// 23 变 19，把「按钮下沿离窗底 = 原版 16 + 边框 7」这条像素不变量撞歪（四个主题都中）。
+/// 所以先照原样铺一帧量高度，只有真超过屏幕可用高那一扇才套滚动区：没超高的窗口布局
+/// 与改之前逐像素一致，超高的那扇才接受这点差别——反正它那本来就得靠滚动才摸得到。
+///
+/// 回退留 32px 滞回：套上之后内容高在阈值附近来回摆（滚动条占了横宽、标签换行数变）
+/// 会让滚动条每帧闪一次。
+fn scroll_body(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    // 150px 留给标题带、窗框边距和任务栏：夹在这里，窗底还在屏幕内，叉才点得到。
+    let max = (ui.ctx().screen_rect().height() - 150.0).max(240.0);
+    // 作用域带窗 id，所以每一扇各记各的。
+    let key = ui.make_persistent_id("nbs_body_scroll");
+    if ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
+        let out = egui::ScrollArea::vertical().max_height(max).show(ui, add_contents);
+        ui.data_mut(|d| d.insert_temp(key, out.content_size.y > max - 32.0));
+    } else {
+        let top = ui.min_rect().max.y;
+        add_contents(ui);
+        ui.data_mut(|d| d.insert_temp(key, ui.min_rect().max.y - top > max));
+    }
+}
+
+/// 这五扇自己已经认了 Escape，且各自有讲究（抬起沿、Ctrl+P 同帧闸、先收下拉再关窗，
+/// 见 `greeting` / `song_info` / `preferences` 里的注释）。取色器那扇更特殊：原版的
+/// Escape 是「退回首选项」（`set_accent_window` 里和「取消」同一条），全局直接关窗会
+/// 把首选项一起带走。全局这一路跳过它们，免得同一次按键走两条关闭路径。
+fn handles_escape_itself(kind: &WindowKind) -> bool {
+    matches!(
+        kind,
+        WindowKind::Greeting
+            | WindowKind::SongInfo
+            | WindowKind::SongInfoEdit
+            | WindowKind::Preferences
+            | WindowKind::SetAccent
+    )
+}
+
+/// 这一下 Escape 该不该归「关掉最上面的界面」。
+///
+/// 取按下沿，理由与 `song_info` 那段一样：egui 的菜单在 `menu.rs:366` 就把这次按下用掉了，
+/// 画到窗口时 `any_popup_open()` 已经是假，所以弹出层要自己挨个看一眼：顶栏菜单、右键菜单、
+/// 标签菜单各自吃掉这一下，窗口留着。输入框/滑杆还拿着焦点时先让给控件
+/// （egui 这一下会取消焦点），不该顺手关窗。
+fn escape_pressed(state: &EditorState, ctx: &Context) -> bool {
+    if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return false;
+    }
+    if state.menubar_open || state.context_menu.is_some() || state.tab_menu.is_some() {
+        return false;
+    }
+    !ctx.memory(|m| m.focused().is_some() || m.any_popup_open())
+}
+
 /// 原版的 `message()` / `question()` / `message_yesnocancel()`：一次一个，答完才轮到
 /// 下一个。普通问答答「否」丢掉整个队列；三键问句的「否 / 取消」由两条续作区分。
 /// 窗口右上角的叉等价于「确定」/「否」/「取消」。
-fn show_modal(state: &mut EditorState, ctx: &Context) {
+fn show_modal(state: &mut EditorState, ctx: &Context, escape: bool) {
     let Some(modal) = state.modals.items.front().cloned() else {
         return;
     };
@@ -214,7 +283,9 @@ fn show_modal(state: &mut EditorState, ctx: &Context) {
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.label(&modal.text);
+            scroll_body(ui, |ui| {
+                ui.label(&modal.text);
+            });
             ui.separator();
             // 按钮行圈进一行高的定界区域：锚定窗口首帧可用区很大，
             // 直接 with_layout(RTL) 会把按钮垂直居中进大空区，把窗口撑高且
@@ -252,8 +323,8 @@ fn show_modal(state: &mut EditorState, ctx: &Context) {
                 });
             });
         });
-    if answer.is_none() && !cancel && !open {
-        // 点右上角的叉：确认框算「确定」，提问框算「否」，三键框算「取消」。
+    if answer.is_none() && !cancel && (escape || !open) {
+        // 点右上角的叉、或按 Escape：确认框算「确定」，提问框算「否」，三键框算「取消」。
         // 叉是系统标题栏画的，反编译 `libdlgmod` 看不到它的返回值，这里取的是
         // Windows 上「Esc = 取消」这条惯例（取证与依据见
         // `.work/songtabs-20261123/gml/message_yesnocancel_返回值.md`，用户要求 #131）。
@@ -9125,11 +9196,12 @@ fn maestro_export_window(state: &mut EditorState, ui: &mut Ui) {
 
 /// 端口自加（用户要求「把新给出来的两条路线接成两个导出样式」）：nbs-fractal 机体投影。
 /// 位置照 MAESTRO 节目单窗口：选项在上、改写清单贴着选项、底部三个按钮。
-/// 与节目单最大的不同是这份产物自带红石，所以窗口里不再讲「要先有机体」。
+/// 实测修正：这份产物里没有时钟也没有电源，所以窗口里照旧不讲「要先有机体」，
+/// 但也不许再说「贴下去就能响」——能不能走到底，交给下面那条红石线自检说。
 fn fractal_export_window(state: &mut EditorState, ui: &mut Ui) {
     ui.label(tr(
-        "This .litematic is a whole redstone music machine: note blocks, repeaters, pistons and wiring are already inside it.\nPaste it and it plays - there is no machine to build first.",
-        "这份 .litematic 是一台完整的红石音乐机：音符盒、中继器、活塞和线路都在里面。\n贴下去就能响，不需要事先搭好机体。",
+        "This .litematic is a machine projection: note blocks, repeaters and wiring are laid out inside it by nbs-fractal, but there is no clock and no power source - you supply the feed.\nThe report below carries a dust check that names every wire run past redstone dust's 15-block range.",
+        "这份 .litematic 是机体投影：音符盒、中继器、红石线都按 nbs-fractal 的布局铺在里面，但没有时钟也没有电源，喂电要你自己接。\n下面报告会有一条红石线自检，点名所有超过红石线 15 格传导预算的段——那些段的尾巴拿不到电。",
     ));
     ui.separator();
 
@@ -9242,6 +9314,122 @@ fn fractal_export_window(state: &mut EditorState, ui: &mut Ui) {
             state.set_message(tr(
                 "Fractal projection export defaults restored",
                 "已恢复 Fractal 机体投影默认设置",
+            ));
+        }
+        if ui.button(tr("Close", "关闭")).clicked() {
+            state.emit(Command::CloseWindow);
+        }
+    });
+}
+
+/// 端口自加：自家 20Hz 七区直轨。恒定 91 列，不镜像；报告量的是空间兑现与触发链。
+fn half_tick_export_window(state: &mut EditorState, ui: &mut Ui) {
+    ui.label(tr(
+        "91 columns wide, 31 group columns of three note slots each: one game tick has 91 slots. Seven pan zones trade lateral distance for volume and panning, each zone seam carries a repeater and shifts its zone 0 to 3 cells down the track. Both 10Hz rows share the z=5 bus and the feed column sits in the middle. The machine is not mirrored: file x runs opposite to the world, while facing strings stay absolute. Verified in-game with the song it was tuned on.",
+        "恒定 91 列、31 根组列，一根组列管三格音槽，也就是每个 game tick 91 槽。七个声像区用横距换音量和声道：区界放中继器，同时把整区往后挪 0 到 3 格。两条 10Hz 排共用 z=5 总线，进线柱落在正中列。整机不做水平镜像——文件 x 轴与游戏里相反，而 facing 字符串是绝对方向。真机已按调它用的那首歌验收过。",
+    ));
+    ui.separator();
+    let mut changed = false;
+    let locked = ui.checkbox(
+        &mut state.half_tick_options.include_locked,
+        tr("Include locked layers", "包含锁定层"),
+    );
+    changed |= locked.clicked();
+    ui.horizontal(|ui| {
+        ui.label(tr("Slot choice", "抢槽口径"));
+        for (value, en, zh) in [
+            (nbs_io::SlotScore::Volume, "keep volume", "保音量"),
+            (nbs_io::SlotScore::Pan, "keep panning", "保声道"),
+        ] {
+            let picked = ui
+                .selectable_value(&mut state.half_tick_options.slot_score, value, tr(en, zh))
+                .clicked();
+            changed |= picked;
+        }
+    });
+    ui.small(tr(
+        "One lateral distance drives both volume and |panning|, so only one of them can be honoured; the other is ignored completely.",
+        "横距同时决定音量和 |声道|，两者不可能都准，所以另一边完全忽略。",
+    ));
+    ui.horizontal(|ui| {
+        ui.label(tr("Framework block", "框架方块"));
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut state.half_tick_options.framework_block)
+                .desired_width(260.0)
+                .hint_text("minecraft:smooth_stone"),
+        );
+        changed |= edit.changed();
+    });
+    ui.small(tr(
+        "Used for supports and frame blocks; instrument blocks stay fixed.",
+        "用于托底和框架方块；乐器方块不受影响。",
+    ));
+    let rail = ui.checkbox(
+        &mut state.half_tick_options.listener_rail,
+        tr("Listener rail (command blocks)", "听点轨道（命令方块）"),
+    );
+    changed |= rail.clicked();
+    ui.small(tr(
+        "Raises the whole machine by 2 cells and lays the rail from your sample in the freed low layers: floor at y=0, one command block per note column on the feed column, all the way to the tail. Its barriers follow the framework block above. The listener rises with the machine, so the note allocation stays cell-for-cell what it is without the rail.",
+        "整机抬高 2 格，空出来的低层照你那份样板铺轨道：y=0 一条地板，进线柱那一列每个音符列一颗命令方块，一路铺到曲末。轨道里的屏障方块跟着上面的框架方块一起换。听点跟着整机一起抬高，所以配器与不铺轨道时逐格一致。",
+    ));
+    if state.half_tick_options.listener_rail {
+        ui.horizontal(|ui| {
+            ui.label(tr("Rail command", "轨道命令"));
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut state.half_tick_options.rail_command)
+                    .desired_width(260.0)
+                    .hint_text(nbs_io::DEFAULT_RAIL_COMMAND),
+            );
+            changed |= edit.changed();
+        });
+        ui.small(tr(
+            "Written verbatim into every block on the rail; leave it empty and the export refuses.",
+            "轨道上每一颗都原样写这一句；留空则不予导出。",
+        ));
+    }
+    ui.horizontal(|ui| {
+        ui.label(tr("File format", "导出格式"));
+        for value in [nbs_io::HalfTickFormat::Schem, nbs_io::HalfTickFormat::Litematic] {
+            let label = if crate::lang() == 1 { value.zh() } else { value.en() };
+            changed |= ui
+                .selectable_value(&mut state.half_tick_options.format, value, label)
+                .clicked();
+        }
+    });
+    ui.small(tr(
+        "Only decides the name the save dialog suggests - the extension you end up with decides what is written, so a file named .litematic always holds a Litematica.",
+        "只决定保存框默认给的名字；真正写哪一种看落盘的后缀，名字是 .litematic 就一定是投影格式。",
+    ));
+    if changed {
+        state.refresh_half_tick_preview();
+    }
+
+    ui.separator();
+    ui.label(tr("Machine and checks", "机体与自检"));
+    if let Some(e) = &state.half_tick_error {
+        ui.label(RichText::new(e.replace('\n', " ")).small().color(Color32::from_rgb(200, 90, 90)));
+    } else if let Some(r) = &state.half_tick_report {
+        for line in r.lines() {
+            ui.label(RichText::new(format!("· {line}")).small());
+        }
+    }
+    if let Some(s) = &state.export_status {
+        ui.separator();
+        ui.label(RichText::new(s).small());
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.button(tr("Export", "导出")).clicked() {
+            state.emit(Command::ExportHalfTickChecked);
+        }
+        if ui.button(tr("Use default", "使用默认值")).clicked() {
+            state.half_tick_options = nbs_io::HalfTickOptions::default();
+            state.export_status = None;
+            state.refresh_half_tick_preview();
+            state.set_message(tr(
+                "20Hz straight layout defaults restored",
+                "已恢复 20Hz 直轨布局默认设置",
             ));
         }
         if ui.button(tr("Close", "关闭")).clicked() {
@@ -9933,6 +10121,45 @@ mod tests {
             crate::fonts::INFO_MED_SIZE,
             "分组标题应等于 fnt_info_med"
         );
+    }
+
+    /// `escape_pressed` 那三道让位闸。帧级用例（`lib.rs`）钉不了这几条——
+    /// `menubar_open` 每帧由菜单条绘制重算，测试里设完到 `show_windows` 早被覆盖，
+    /// 所以这里直接量函数本身：一次 `run` 里翻状态，输入事件整个 pass 都读得到。
+    #[test]
+    fn escape_pressed_yields_to_menus_and_focus() {
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        state.menubar_open = false;
+        state.context_menu = None;
+        state.tab_menu = None;
+        let esc = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc, |ctx| {
+            assert!(escape_pressed(&state, ctx), "空场上这一下归窗口");
+            state.menubar_open = true;
+            assert!(!escape_pressed(&state, ctx), "顶栏菜单开着：先收菜单");
+            state.menubar_open = false;
+            state.context_menu = Some(crate::state::ContextMenu {
+                pos: egui::Pos2::ZERO,
+                cell: (0, 0),
+                kind: crate::state::ContextKind::Grid,
+            });
+            assert!(!escape_pressed(&state, ctx), "右键菜单开着：先收右键菜单");
+            state.context_menu = None;
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("nbs_fake_textedit")));
+            assert!(!escape_pressed(&state, ctx), "控件拿着焦点：先还给控件");
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("nbs_fake_textedit")));
+            assert!(escape_pressed(&state, ctx), "焦点交还之后窗口才接得住");
+        });
     }
 
     #[test]

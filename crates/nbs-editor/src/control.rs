@@ -25,10 +25,12 @@ use nbs_control::{
     ActionInfo, BarOverview, BatchField, CellNote, ChangeReport, ClientBoard, ControlServer, Data,
     Diagnostics, Discovery, ErrorCode, ErrorInfo, HistoryInfo, ImportChannelMap, ImportDrumMap,
     ImportEnhancedChannel, ImportEnhancedOptions, ImportMidiOptions, ImportRangeMode, ImportSlot,
-    ImportSubstitution, Inbox, InstrumentInfo, JobHandle, JobInfo, JobRegistry, JobStatus,
+    ImportSubstitution, ImportSustain, ImportSustainDensity, Inbox, InstrumentInfo, JobHandle,
+    JobInfo, JobRegistry, JobStatus,
     LayerInfo, MidiChannelPlan, MidiDrumPlan, MidiEnhancedReport, MidiPartPlan, MidiPlan,
-    MidiTrackInfo, NoteCell, Op, Outcome, Playback, Scope, SelectTarget, SelectionInfo,
-    ServerConfig, SetMeta, Snapshot, TabInfo, TabRef, TranscribeOptions, PROTOCOL_VERSION,
+    MidiTrackInfo, NoteCell, NoteFilter, NoteRun, NoteView, Op, Outcome, Playback, Scope,
+    SelectTarget, SelectionInfo, ServerConfig, SetMeta, Snapshot, TabInfo, TabRef,
+    TranscribeOptions, PROTOCOL_VERSION,
 };
 use nbs_core::model::{
     Note, Song, FIRST_CUSTOM_INDEX, KEY_MAX, MC_KEY_MAX, MC_KEY_MIN, PAN_MAX, PIT_MAX, VEL_MAX,
@@ -39,8 +41,23 @@ use crate::state::{EditorState, Flag};
 
 /// 一条请求最多写多少格。AI 一次生成上万音符是正常活，但让主线程一帧卡死不值得。
 const MAX_CELLS_PER_CALL: usize = 50_000;
-/// `GetNotes` 一次最多回多少格，截断会显式标出来。
+/// `GetNotes` 一次最多回多少条，截断会显式标出来。这是**硬上限**：调用方把 `limit`
+/// 写得比它还大，只会被压回来并在回执里说一句，不会被当成「那就都给我」。
 const MAX_CELLS_RETURNED: usize = 20_000;
+/// 没给 `limit` 时一次回多少条。2 万格是十万字节量级，一个 AI 读谱正常只要几百条，
+/// 默认卡小是让「顺手读一段」不把上下文吃光。
+const DEFAULT_CELLS_RETURNED: usize = 1_000;
+/// 没给 `max_bytes` 时按多大载荷折算条数。
+const DEFAULT_NOTE_BYTES: usize = 128 * 1024;
+/// `max_bytes` 的硬上限：1 MiB。超过它就不算「读一段」，是在把整首歌往协议帧里灌。
+const MAX_NOTE_BYTES: usize = 1024 * 1024;
+/// 三种形状的每条目字节估算，用来把 `max_bytes` 换成条数。
+///
+/// 用 `serde_json` 实测过（`the_note_byte_estimate_tracks_the_real_payload`）：键名、
+/// 数值位数都算进去了，偏差控制在一成上下。改 `NoteCell` / `NoteRun` 的字段时这里要跟着改。
+const BYTES_PER_NOTE_CELL: usize = 112;
+const BYTES_PER_NOTE_COLUMN: usize = 33;
+const BYTES_PER_NOTE_RUN: usize = 128;
 /// 小节文字视图一次最多切几节：再多就不是「读一段」，而是让主线程拼一份没人读的长文本。
 const MAX_BARS_RETURNED: usize = 256;
 /// 一小节的文字最多列几格，超了以 `…` 收尾（`cells` 仍是真实条数）。
@@ -366,7 +383,7 @@ fn is_tab_read(op: &Op) -> bool {
         op,
         Op::GetSnapshot
             | Op::GetNotes { .. }
-            | Op::GetLayers
+            | Op::GetLayers { .. }
             | Op::GetSelection
             | Op::GetInstruments
             | Op::GetHistory
@@ -551,6 +568,7 @@ fn execute_active(
                 protocol: ch.protocol,
                 rev: state.doc.song.rev,
                 song_session: state.store.active_session(),
+                pid: std::process::id(),
             },
             current_report(state, String::new()),
         ),
@@ -573,6 +591,9 @@ fn execute_active(
             layer_to,
             ticks_per_bar,
             bars,
+            limit,
+            max_bytes,
+            view,
         } => match read_notes(
             state,
             *tick_from,
@@ -581,17 +602,19 @@ fn execute_active(
             *layer_to,
             *ticks_per_bar,
             *bars,
+            *limit,
+            *max_bytes,
+            *view,
         ) {
             Ok((data, message)) => ok_data(state, data, message),
             Err(error) => Outcome::err(error, current_report(state, String::new())),
         },
-        Op::GetLayers => ok_data(
-            state,
-            Data::Layers {
-                layers: layer_infos(state),
-            },
-            String::new(),
-        ),
+        Op::GetLayers { layer_from, layer_to } => {
+            match read_layers(state, *layer_from, *layer_to) {
+                Ok((data, message)) => ok_data(state, data, message),
+                Err(error) => Outcome::err(error, current_report(state, String::new())),
+            }
+        }
         Op::GetSelection => ok_data(
             state,
             Data::Selection(Box::new(selection_info(&state.doc.selection))),
@@ -966,12 +989,32 @@ fn write(
         }
         Op::RemoveCells {
             cells,
+            scope,
+            filter,
             label,
             expect_rev,
         } => {
             rev_check(*expect_rev, state.doc.song.rev)?;
+            if !cells.is_empty() && scope.is_some() {
+                return Err(bad(
+                    "cells 和 scope 各点了一份要删的，到底听哪份不清楚——挑一个",
+                    "cells and scope each name a set to remove; pick one",
+                ));
+            }
+            if let Some(scope) = scope {
+                return remove_in_scope(state, scope, filter.as_ref(), label.as_deref());
+            }
+            if filter.is_some() {
+                return Err(bad(
+                    "filter 是配 scope 用的：逐格点名的 cells 里没有可筛的东西，要按条件删请给 scope",
+                    "filter goes with scope: named cells leave nothing to filter - give a scope",
+                ));
+            }
             if cells.is_empty() {
-                return Err(bad("cells 为空", "cells is empty"));
+                return Err(bad(
+                    "cells 为空，也没给 scope：要么点名格子，要么给个范围",
+                    "cells is empty and no scope given: name the cells or give a range",
+                ));
             }
             if cells.len() > MAX_CELLS_PER_CALL {
                 return Err(too_many(cells.len()));
@@ -1004,6 +1047,7 @@ fn write(
             field,
             mode,
             value,
+            values,
             scope,
             label,
             expect_rev,
@@ -1012,13 +1056,36 @@ fn write(
             let add = match mode.as_str() {
                 "set" => false,
                 "add" => true,
+                // 按段铺档位是另一套走法：它要的是一张表而不是一个数，展开逻辑单独一条函数。
+                "run" => {
+                    return batch_field_by_run(
+                        state,
+                        *field,
+                        value.to_owned(),
+                        values.as_deref(),
+                        scope,
+                        label.as_deref(),
+                    )
+                }
                 other => {
                     return Err(bad(
-                        format!("mode 只认 set / add，收到 {other:?}"),
-                        format!("mode must be set or add, got {other:?}"),
+                        format!("mode 只认 set / add / run，收到 {other:?}"),
+                        format!("mode must be set, add or run, got {other:?}"),
                     ))
                 }
             };
+            if values.is_some() {
+                return Err(bad(
+                    "values 是 mode=run 那张档位表：set / add 请只给 value，两份同时给不知道听哪份",
+                    "values belongs to mode=run; set/add take a single value - both given is ambiguous",
+                ));
+            }
+            let value = value.ok_or_else(|| {
+                bad(
+                    format!("mode={mode} 要给 value（按段铺那条线请用 mode=run + values）"),
+                    format!("mode={mode} needs value (for a per-position line use mode=run + values)"),
+                )
+            })?;
             let label = label
                 .clone()
                 .unwrap_or_else(|| say("批量修改", "Batch change"));
@@ -1041,7 +1108,7 @@ fn write(
                     tx.track_selection();
                     tx.selection().change_all(|note| {
                         touched += 1;
-                        if apply_field(note, *field, add, *value, limits) {
+                        if apply_field(note, *field, add, value, limits) {
                             clamped += 1;
                         }
                     });
@@ -1059,7 +1126,7 @@ fn write(
                     }
                     for (tick, layer, mut note) in targets {
                         touched += 1;
-                        if apply_field(&mut note, *field, add, *value, limits) {
+                        if apply_field(&mut note, *field, add, value, limits) {
                             clamped += 1;
                         }
                         tx.song().set(tick, layer, note);
@@ -1340,13 +1407,14 @@ fn write(
                 }
             }
             tx.commit();
+            // 只回声被改的这一层：整张层表按层数算字节，改一层属性回十来 KB 没人读。
+            let echo = layer_row(state, *index);
+            let name = echo.as_ref().map(|l| l.name.clone()).unwrap_or_default();
             Ok((
-                Some(Data::Layers {
-                    layers: layer_infos(state),
-                }),
+                echo.map(|layer| Data::Layer { layer }),
                 say(
-                    format!("已更新图层 {index}"),
-                    format!("Updated layer {index}"),
+                    format!("已更新图层 {index}「{name}」"),
+                    format!("Updated layer {index} \"{name}\""),
                 ),
             ))
         }
@@ -2136,6 +2204,8 @@ fn check_midi_overrides(
             || e.force_fold.is_some()
             || e.sustain.is_some()
             || e.sustain_fade.is_some()
+            || !e.sustain_tracks.is_empty()
+            || e.sustain_density.is_some()
             || e.separate_voices.is_some()
             || e.voice_ignore_metadata.is_some()
             || e.dedupe_notes.is_some()
@@ -2146,6 +2216,58 @@ fn check_midi_overrides(
                 "给了 enhanced 的其他字段却没带 enabled=true：这些字段会被整个跳过、走传统导入。要么带上 enabled，要么别给。",
                 "enhanced fields given without enabled=true would be skipped and the traditional importer used. Pass enabled or drop the fields.",
             ));
+        }
+        // 延音这一族在 `sustain = off` 时整族惰性：`sustain_plan` 判到 Off 就直接返回
+        // `None`，导入退回传统尾音。给了却不生效，和把字段名拼错是同一种坑，所以在这里拒掉。
+        let sustain = e.sustain.unwrap_or_default();
+        let mut given = Vec::new();
+        if e.sustain_fade.is_some() {
+            given.push("sustain_fade");
+        }
+        if !e.sustain_tracks.is_empty() {
+            given.push("sustain_tracks");
+        }
+        if e.sustain_density.is_some() {
+            given.push("sustain_density");
+        }
+        if sustain == ImportSustain::Off && !given.is_empty() {
+            return Err(bad(
+                format!(
+                    "{} 要 sustain 为 all 或 tracks 才生效，而这次 sustain 是 off：要么带上 sustain，要么别给这几项",
+                    given.join(" / ")
+                ),
+                format!(
+                    "{} only takes effect when sustain is all or tracks, but sustain is off: set sustain or drop those fields",
+                    given.join(" / ")
+                ),
+            ));
+        }
+        if sustain == ImportSustain::Tracks && e.sustain_tracks.is_empty() {
+            return Err(bad(
+                "sustain = tracks 是「只重敲列出的轨道」，可 sustain_tracks 是空的——那样一颗都不会重敲。要么列上轨号（候选见 inspect_midi 回执的 sustain_candidates），要么改用 all",
+                "sustain = tracks retriggers only listed tracks, but sustain_tracks is empty - nothing would be retriggered. List track indices (see sustain_candidates in the inspect_midi reply) or use all",
+            ));
+        }
+        if sustain != ImportSustain::Tracks && !e.sustain_tracks.is_empty() {
+            return Err(bad(
+                format!("sustain_tracks 只在 sustain = tracks 时用得上，这次 sustain 是 {sustain:?}：这份白名单会被整个跳过"),
+                format!("sustain_tracks is only read when sustain = tracks, but sustain is {sustain:?} - the list would be skipped"),
+            ));
+        }
+        let track_count = u32::try_from(midi.tracks.len()).unwrap_or(u32::MAX);
+        for &track in &e.sustain_tracks {
+            if track >= track_count {
+                return Err(out_of_range(
+                    format!(
+                        "白名单里的轨号 {track} 超出这个文件的 0..={}",
+                        track_count.saturating_sub(1)
+                    ),
+                    format!(
+                        "Listed track {track} is outside this file's 0..={}",
+                        track_count.saturating_sub(1)
+                    ),
+                ));
+            }
         }
         let mut seen_channel = [false; 16];
         for c in &e.channels {
@@ -2322,16 +2444,32 @@ fn midi_effective(
         }
         enh.smart_substitute = e.smart_substitute.unwrap_or(enh.smart_substitute);
         enh.force_fold = e.force_fold.unwrap_or(enh.force_fold);
-        // MCP 契约里 sustain 还是 bool（origin/main 已发布）：true = 所有轨道都重敲。
-        // 三态的「只重敲选中的轨道」和白名单只在界面里给，MCP 读回统一报 true。
-        if let Some(on) = e.sustain {
-            enh.sustain = if on {
-                nbs_io::midi_enhanced::SustainMode::All
-            } else {
-                nbs_io::midi_enhanced::SustainMode::Off
+        // 三态直接落值：bool 那种老写法在反序列化时就折成 all / off 了（`ImportSustain`）。
+        if let Some(mode) = e.sustain {
+            enh.sustain = match mode {
+                ImportSustain::Off => nbs_io::midi_enhanced::SustainMode::Off,
+                ImportSustain::All => nbs_io::midi_enhanced::SustainMode::All,
+                ImportSustain::Tracks => nbs_io::midi_enhanced::SustainMode::Tracks,
             };
         }
+        // 白名单是个集合：重复的轨号合成一条，排序后回显也稳定（界面上勾选也是排序存的）。
+        if !e.sustain_tracks.is_empty() {
+            let mut listed = e
+                .sustain_tracks
+                .iter()
+                .map(|&track| track as usize)
+                .collect::<Vec<_>>();
+            listed.sort_unstable();
+            listed.dedup();
+            enh.sustain_tracks = listed;
+        }
         enh.sustain_fade = e.sustain_fade.unwrap_or(enh.sustain_fade);
+        if let Some(density) = e.sustain_density {
+            enh.sustain_density = match density {
+                ImportSustainDensity::Measured => nbs_io::midi_enhanced::SustainDensity::Measured,
+                ImportSustainDensity::EveryTick => nbs_io::midi_enhanced::SustainDensity::EveryTick,
+            };
+        }
         enh.separate_voices = e.separate_voices.unwrap_or(enh.separate_voices);
         enh.voice_ignore_metadata = e
             .voice_ignore_metadata
@@ -2437,6 +2575,11 @@ fn midi_compute(
                 name: track.name.clone(),
                 events: track.events.len(),
             })
+            .collect(),
+        // 和界面延音那一页同一份判据：调用方要列白名单，得先看得见「哪些轨长到会重敲出差别」。
+        sustain_candidates: nbs_io::midi_enhanced::sustain_candidate_tracks(&midi)
+            .into_iter()
+            .filter_map(|track| u32::try_from(track).ok())
             .collect(),
         channels: (0..=midi.channels)
             .filter(|channel| *channel != 9)
@@ -2585,8 +2728,21 @@ fn midi_echo_enhanced(enh: &nbs_io::midi_enhanced::EnhancedMidiOptions) -> Impor
         }),
         smart_substitute: Some(enh.smart_substitute),
         force_fold: Some(enh.force_fold),
-        sustain: Some(enh.sustain != nbs_io::midi_enhanced::SustainMode::Off),
+        sustain: Some(match enh.sustain {
+            nbs_io::midi_enhanced::SustainMode::Off => ImportSustain::Off,
+            nbs_io::midi_enhanced::SustainMode::All => ImportSustain::All,
+            nbs_io::midi_enhanced::SustainMode::Tracks => ImportSustain::Tracks,
+        }),
+        sustain_tracks: enh
+            .sustain_tracks
+            .iter()
+            .filter_map(|&track| u32::try_from(track).ok())
+            .collect(),
         sustain_fade: Some(enh.sustain_fade),
+        sustain_density: Some(match enh.sustain_density {
+            nbs_io::midi_enhanced::SustainDensity::Measured => ImportSustainDensity::Measured,
+            nbs_io::midi_enhanced::SustainDensity::EveryTick => ImportSustainDensity::EveryTick,
+        }),
         separate_voices: Some(enh.separate_voices),
         voice_ignore_metadata: Some(enh.voice_ignore_metadata),
         dedupe_notes: Some(enh.dedupe_notes),
@@ -2972,8 +3128,142 @@ fn format_tag(format: &nbs_control::ExportFormat) -> &'static str {
     }
 }
 
-/// 读一侧的取格子：范围越界直接拒，命中太多则截断并明说。
-/// 截断必须显式，否则调用方会把前 2 万格当成整首歌。
+/// 只数格子、不克隆音符：截断回执要说清「范围里真实有多少条」，这份代价不该跟着预算走。
+fn count_notes(song: &Song, tf: u32, tt: u32, lf: u32, lt: u32) -> usize {
+    if tt < tf || lt < lf {
+        return 0;
+    }
+    song.columns
+        .range(tf..=tt)
+        .map(|(_, column)| column.notes.range(lf..=lt).count())
+        .sum()
+}
+
+/// 取前 `want` 格，顺序固定为 tick 升序、同 tick 按层升序。调用方一律多要一格留给
+/// 「还有没有」的判断：整段矩形物化一遍再扔掉大半，是让主线程白干的写法。
+fn take_notes(song: &Song, tf: u32, tt: u32, lf: u32, lt: u32, want: usize) -> Vec<(u32, u32, Note)> {
+    let mut out = Vec::new();
+    if want == 0 || tt < tf || lt < lf {
+        return out;
+    }
+    'column: for (&tick, cell) in song.columns.range(tf..=tt) {
+        for (&layer, note) in cell.notes.range(lf..=lt) {
+            out.push((tick, layer, *note));
+            if out.len() >= want {
+                break 'column;
+            }
+        }
+    }
+    out
+}
+
+/// 延音段：同层、同音色、同键、tick 一格接一格算一段。段的先后按**起处**排，和逐格视图
+/// 同一个口径——同一区间用两种形状读，第 N 段说的得是同一批格子，而不是「谁先断掉谁先出场」。
+/// 段数与格数照旧数到末了，内容只留前 `cap` 段。
+fn runs_in_rect(
+    song: &Song,
+    tf: u32,
+    tt: u32,
+    lf: u32,
+    lt: u32,
+    cap: usize,
+) -> (Vec<NoteRun>, usize, usize) {
+    // 每层记着「现在开着的那一段」：段本体之外还记它在 `runs` 里的下标，超出上限的段不再留。
+    let mut open: Vec<Option<(NoteRun, Option<usize>)>> = Vec::new();
+    let mut runs: Vec<NoteRun> = Vec::new();
+    let mut total_runs = 0usize;
+    let mut total_cells = 0usize;
+    if tt < tf || lt < lf {
+        return (runs, total_runs, total_cells);
+    }
+    for (&tick, cell) in song.columns.range(tf..=tt) {
+        for (&layer, note) in cell.notes.range(lf..=lt) {
+            total_cells += 1;
+            let slot = (layer - lf) as usize;
+            if open.len() <= slot {
+                open.resize(slot + 1, None);
+            }
+            let current = open[slot].take();
+            let keeps = match &current {
+                Some((run, _)) => {
+                    run.instrument == note.instrument
+                        && run.key == note.key
+                        && run.tick_to + 1 == tick
+                }
+                None => false,
+            };
+            if keeps {
+                let (mut run, kept) = current.expect("keeps 刚查过它");
+                run.tick_to = tick;
+                run.cells += 1;
+                run.velocity_to = note.velocity;
+                if let Some(index) = kept {
+                    runs[index] = run.clone();
+                }
+                open[slot] = Some((run, kept));
+                continue;
+            }
+            total_runs += 1;
+            let run = NoteRun {
+                layer,
+                instrument: note.instrument,
+                key: note.key,
+                tick_from: tick,
+                tick_to: tick,
+                cells: 1,
+                velocity_from: note.velocity,
+                velocity_to: note.velocity,
+            };
+            let kept = (runs.len() < cap).then(|| {
+                runs.push(run.clone());
+                runs.len() - 1
+            });
+            open[slot] = Some((run, kept));
+        }
+    }
+    (runs, total_runs, total_cells)
+}
+
+/// `get_notes` 一次回多少条：条数上限和字节预算折成一个条数，并说清哪一条在管。
+///
+/// 每条目只给字节**估算**（见 `BYTES_PER_NOTE_*`）。定这两个数的本意是「别让一次调用
+/// 吃掉几十 KB 上下文」，不是精确计费——所以真值拿测试对着 `serde_json` 量（
+/// `the_note_byte_estimate_tracks_the_real_payload`），差过两成就得回来改这里。
+struct NoteQuota {
+    /// 生效条数上限，0 = 一条都不回。
+    count: usize,
+    /// 管住这次的是 `max_bytes` 还是 `limit`。
+    by_bytes: bool,
+    /// 每条目字节估算。
+    row_bytes: usize,
+    /// true = 调用方给的值高过硬上限。
+    clamped: bool,
+}
+
+fn note_quota(view: NoteView, limit: Option<usize>, max_bytes: Option<usize>) -> NoteQuota {
+    let row_bytes = match view {
+        NoteView::Cells => BYTES_PER_NOTE_CELL,
+        NoteView::Columns => BYTES_PER_NOTE_COLUMN,
+        NoteView::Runs => BYTES_PER_NOTE_RUN,
+    };
+    let wanted_limit = limit.unwrap_or(DEFAULT_CELLS_RETURNED);
+    let wanted_bytes = max_bytes.unwrap_or(DEFAULT_NOTE_BYTES);
+    let eff_limit = wanted_limit.min(MAX_CELLS_RETURNED);
+    let eff_bytes = wanted_bytes.min(MAX_NOTE_BYTES);
+    let by_bytes = (eff_bytes / row_bytes.max(1)).max(1);
+    NoteQuota {
+        count: eff_limit.min(by_bytes),
+        // 谁小谁管，说的是**压过之后**的两个数：给了一百万条、天花板两万，
+        // 那这一刀是条数上限砍的，不该推给字节预算。
+        by_bytes: by_bytes < eff_limit,
+        row_bytes,
+        clamped: wanted_limit > MAX_CELLS_RETURNED || wanted_bytes > MAX_NOTE_BYTES,
+    }
+}
+
+/// 读一侧的取格子：范围越界直接拒，命中太多则按预算截断并明说总数。
+/// 截断必须显式，否则调用方会把回出去的那几条当成整首歌。
+#[allow(clippy::too_many_arguments)]
 fn read_notes(
     state: &EditorState,
     tick_from: Option<u32>,
@@ -2982,6 +3272,9 @@ fn read_notes(
     layer_to: Option<u32>,
     ticks_per_bar: Option<u32>,
     bars: Option<[u32; 2]>,
+    limit: Option<usize>,
+    max_bytes: Option<usize>,
+    view: Option<NoteView>,
 ) -> Result<(Data, String), ErrorInfo> {
     let song = &state.doc.song;
     let layers = song.layers.len() as u32;
@@ -3056,19 +3349,136 @@ fn read_notes(
             ),
         ));
     }
-    let raw = song.notes_in_rect(tf, lf, tt, lt);
-    let total = raw.len();
-    let truncated = total > MAX_CELLS_RETURNED;
-    let cells: Vec<NoteCell> = raw
-        .iter()
-        .take(MAX_CELLS_RETURNED)
-        .map(|&(tick, layer, note)| note_cell(tick, layer, note))
-        .collect();
-    // 文字视图只在请求点名要时给：不要的人不该多一份没人读的文本。
-    let bar_views = if bars.is_some() || ticks_per_bar.is_some() {
+    let view = view.unwrap_or_default();
+    let quota = note_quota(view, limit, max_bytes);
+    // 小节文字视图只挂在 cells 形状上，而且要覆盖整段区间，所以那一路把矩形走满；
+    // 其余形状只为真正回得出去的那部分干活，延音段自己一趟走完。
+    let with_bars = view == NoteView::Cells && (bars.is_some() || ticks_per_bar.is_some());
+    let want = match view {
+        NoteView::Runs => 0,
+        _ if with_bars => usize::MAX,
+        _ => quota.count + 1,
+    };
+    let raw = take_notes(song, tf, tt, lf, lt, want);
+    let bar_views = if with_bars {
         bar_overviews(&raw, tf, tt, width, state.flags.flats)
     } else {
         Vec::new()
+    };
+    // 小节数先留一份：bar_views 之后要搬进回执，回执拼文字时不能再借它。
+    let bar_count = bar_views.len();
+    let cells_total = || count_notes(song, tf, tt, lf, lt);
+    let cell_rows = |n: usize| -> Vec<NoteCell> {
+        raw.iter()
+            .take(n)
+            .map(|&(tick, layer, note)| note_cell(tick, layer, note))
+            .collect()
+    };
+    let (data, extra, truncated) = match view {
+        NoteView::Cells => {
+            let total = if with_bars { raw.len() } else { cells_total() };
+            let shown = raw.len().min(quota.count);
+            let truncated = shown < total;
+            let extra = if truncated {
+                say(
+                    format!("范围里共 {total} 格，只回了前 {shown} 格"),
+                    format!("Range holds {total} cells, returning the first {shown}"),
+                )
+            } else {
+                String::new()
+            };
+            (
+                Data::Notes {
+                    cells: cell_rows(quota.count),
+                    truncated,
+                    limit: quota.count,
+                    total,
+                    bar_overview: bar_views,
+                },
+                extra,
+                truncated,
+            )
+        }
+        NoteView::Columns => {
+            let total = cells_total();
+            let shown = raw.len().min(quota.count);
+            let truncated = shown < total;
+            let extra = if truncated {
+                say(
+                    format!("范围里共 {total} 格，只回了前 {shown} 格"),
+                    format!("Range holds {total} cells, returning the first {shown}"),
+                )
+            } else {
+                String::new()
+            };
+            let mut tick = Vec::with_capacity(shown);
+            let mut layer = Vec::with_capacity(shown);
+            let mut instrument = Vec::with_capacity(shown);
+            let mut key = Vec::with_capacity(shown);
+            let mut velocity = Vec::with_capacity(shown);
+            let mut panning = Vec::with_capacity(shown);
+            let mut pitch = Vec::with_capacity(shown);
+            let mut out_of_range = Vec::with_capacity(shown);
+            // 拆列之前先过一遍 note_cell：out_of_range 的判据必须和 cells 视图同源，
+            // 两边各写一份的话，改天只会改到一处。
+            for cell in cell_rows(quota.count) {
+                tick.push(cell.tick);
+                layer.push(cell.layer);
+                instrument.push(cell.instrument);
+                key.push(cell.key);
+                velocity.push(cell.velocity);
+                panning.push(cell.panning);
+                pitch.push(cell.pitch);
+                out_of_range.push(cell.out_of_range);
+            }
+            (
+                Data::NoteColumns {
+                    tick,
+                    layer,
+                    instrument,
+                    key,
+                    velocity,
+                    panning,
+                    pitch,
+                    out_of_range,
+                    truncated,
+                    limit: quota.count,
+                    total,
+                },
+                extra,
+                truncated,
+            )
+        }
+        NoteView::Runs => {
+            let (runs, total_runs, total_cells) = runs_in_rect(song, tf, tt, lf, lt, quota.count);
+            let shown = runs.len();
+            let truncated = shown < total_runs;
+            // 段数少不等于格子少，两个数一起报，否则读的人以为这首曲子被压掉了大半。
+            let extra = if truncated {
+                say(
+                    format!("范围里共 {total_runs} 段 / {total_cells} 格，只回了前 {shown} 段"),
+                    format!(
+                        "Range holds {total_runs} runs over {total_cells} cells, returning the first {shown}"
+                    ),
+                )
+            } else {
+                say(
+                    format!("共 {total_runs} 段 / {total_cells} 格"),
+                    format!("{total_runs} runs over {total_cells} cells"),
+                )
+            };
+            (
+                Data::NoteRuns {
+                    runs,
+                    truncated,
+                    limit: quota.count,
+                    total_runs,
+                    total_cells,
+                },
+                extra,
+                truncated,
+            )
+        }
     };
     let mut message = String::new();
     // 省略的边界要说清算成了什么，否则调用方分不清「这段本来就空」和「我少读了」。
@@ -3078,42 +3488,55 @@ fn read_notes(
             format!("tick range resolved from the song: {tf}..={tt}"),
         ));
     }
-    if !bar_views.is_empty() {
+    if bar_count > 0 {
         if !message.is_empty() {
             message.push_str(if zh() { "；" } else { "; " });
         }
         // 宽度是从拍号来的还是人给的要说出来：同一份谱按 16 和按 12 切出来的小节不是一回事。
         message.push_str(&say(
             format!(
-                "{} 小节，每节 {width} 格（{}）",
-                bar_views.len(),
+                "{bar_count} 小节，每节 {width} 格（{}）",
                 if ticks_per_bar.is_some() { "指定" } else { "取自拍号" }
             ),
             format!(
-                "{} bars, {width} ticks each ({})",
-                bar_views.len(),
+                "{bar_count} bars, {width} ticks each ({})",
                 if ticks_per_bar.is_some() { "given" } else { "from time signature" }
             ),
+        ));
+    }
+    if view != NoteView::Cells && (bars.is_some() || ticks_per_bar.is_some()) {
+        if !message.is_empty() {
+            message.push_str(if zh() { "；" } else { "; " });
+        }
+        message.push_str(&say(
+            "小节文字视图只在 view=cells 给，这里 bars / ticks_per_bar 只用来定区间",
+            "the bar text view is cells-only; bars / ticks_per_bar only narrowed the range here",
         ));
     }
     if truncated {
         if !message.is_empty() {
             message.push_str(if zh() { "；" } else { "; " });
         }
+        message.push_str(&extra);
+        let source = if quota.by_bytes { "max_bytes" } else { "limit" };
         message.push_str(&say(
-            format!("范围里共 {total} 格，只回了前 {MAX_CELLS_RETURNED} 格"),
-            format!("Range holds {total} cells, returning the first {MAX_CELLS_RETURNED}"),
+            format!("（上限 {} 条由 {source} 定，每条约 {} 字节）", quota.count, quota.row_bytes),
+            format!(
+                " (cap {} items set by {source}, ~{} bytes per item)",
+                quota.count, quota.row_bytes
+            ),
         ));
+        if quota.clamped {
+            message.push_str(&say(
+                format!("；你给的额度高过硬上限，已压回（条数 ≤ {MAX_CELLS_RETURNED}，字节 ≤ {MAX_NOTE_BYTES}）"),
+                format!(
+                    "; the cap you asked for is above the hard ceiling and was pulled back ({} items / {} bytes)",
+                    MAX_CELLS_RETURNED, MAX_NOTE_BYTES
+                ),
+            ));
+        }
     }
-    Ok((
-        Data::Notes {
-            cells,
-            truncated,
-            limit: MAX_CELLS_RETURNED,
-            bar_overview: bar_views,
-        },
-        message,
-    ))
+    Ok((data, message))
 }
 
 /// 把矩形里的音符按小节切成一行行文字：`0:C4(2) 6:G4(2)`。
@@ -3176,19 +3599,25 @@ fn note_cell(tick: u32, layer: u32, note: Note) -> NoteCell {
     }
 }
 
-fn layer_infos(state: &EditorState) -> Vec<LayerInfo> {
+/// 层表：`from..=to` 这段层号的属性与真实格数。调用方负责先把区间校过界。
+///
+/// 格数只能整趟扫音符，所以一次算完一段，别按层各扫一遍。
+fn layer_rows(state: &EditorState, from: usize, to: usize) -> Vec<LayerInfo> {
     let song = &state.doc.song;
     let any_solo = song.any_solo();
     let locked = song.locked_layers();
-    let mut counts = vec![0usize; song.layers.len()];
+    let mut counts = vec![0usize; to - from + 1];
     for (_, layer, _) in song.iter_notes() {
-        if let Some(slot) = counts.get_mut(layer as usize) {
-            *slot += 1;
+        let index = layer as usize;
+        if index >= from && index <= to {
+            counts[index - from] += 1;
         }
     }
     song.layers
         .iter()
         .enumerate()
+        .skip(from)
+        .take(counts.len())
         .map(|(index, layer)| LayerInfo {
             index: index as u32,
             name: layer.name.clone(),
@@ -3203,9 +3632,51 @@ fn layer_infos(state: &EditorState) -> Vec<LayerInfo> {
             // 「生效」锁定态和界面一致：有别的层独奏时，普通层其实发不出声。
             effectively_locked: layer.is_locked(any_solo)
                 || locked.get(index).copied().unwrap_or(false),
-            notes: counts.get(index).copied().unwrap_or(0),
+            notes: counts[index - from],
         })
         .collect()
+}
+
+fn layer_infos(state: &EditorState) -> Vec<LayerInfo> {
+    let len = state.doc.song.layers.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    layer_rows(state, 0, len - 1)
+}
+
+/// 只回声一层：改完一层属性不该把整张层表推回去。
+fn layer_row(state: &EditorState, index: u32) -> Option<LayerInfo> {
+    layer_rows(state, index as usize, index as usize).pop()
+}
+
+/// 层号闭区间读数；省略两头 = 全部层。
+fn read_layers(
+    state: &EditorState,
+    layer_from: Option<u32>,
+    layer_to: Option<u32>,
+) -> Result<(Data, String), ErrorInfo> {
+    let len = state.doc.song.layers.len() as u32;
+    let last = len.saturating_sub(1);
+    let lf = layer_from.unwrap_or(0);
+    let lt = layer_to.unwrap_or(last);
+    if lf > lt || lt > last {
+        return Err(out_of_range(
+            format!("图层范围 {lf}..={lt} 超出 0..{last}"),
+            format!("Layer range {lf}..={lt} outside 0..{last}"),
+        ));
+    }
+    let layers = layer_rows(state, lf as usize, lt as usize);
+    // 给过边界就得说清回的是哪一段，否则部分清单和整张表在回执里长得一样。
+    let message = if layer_from.is_some() || layer_to.is_some() {
+        say(
+            format!("图层 {lf}..={lt}，共 {} 行（工程 {len} 层）", layers.len()),
+            format!("Layers {lf}..={lt}: {} of {len} rows", layers.len()),
+        )
+    } else {
+        String::new()
+    };
+    Ok((Data::Layers { layers }, message))
 }
 
 fn instrument_infos(state: &EditorState, active: bool) -> Vec<InstrumentInfo> {
@@ -3341,6 +3812,7 @@ fn snapshot(
         diagnostics: Box::new(diagnostics(state)),
         modal_count: active.then(|| state.modals.items.len()),
         open_window: state.window.as_ref().map(|kind| format!("{kind:?}")),
+        pid: std::process::id(),
     }
 }
 
@@ -4769,19 +5241,32 @@ fn notes_in_scope(
     state: &EditorState,
     scope: &Scope,
 ) -> Result<(Vec<(u32, u32, Note)>, usize), ErrorInfo> {
+    let locked = state.doc.song.locked_layers();
+    let mut skipped = 0usize;
+    let out = notes_in_range(state, scope)?
+        .into_iter()
+        .filter(|(_, layer, _)| {
+            let is_locked = locked.get(*layer as usize).copied().unwrap_or(false);
+            skipped += usize::from(is_locked);
+            !is_locked
+        })
+        .collect();
+    Ok((out, skipped))
+}
+
+/// 范围内的音符，**不动锁定层那一刀**：范围校验只有这一处，谁要自己配对「命中几格、
+/// 因为锁定跳过几格」就得拿全量，否则报出去的数是筛过之后的，和范围里的实际数对不上。
+fn notes_in_range(state: &EditorState, scope: &Scope) -> Result<Vec<(u32, u32, Note)>, ErrorInfo> {
     let song = &state.doc.song;
-    let locked = song.locked_layers();
-    let raw: Vec<(u32, u32, Note)> = match scope {
-        Scope::All => song.iter_notes().collect(),
-        Scope::Selection => {
-            return Err(ErrorInfo::new(
-                ErrorCode::Internal,
-                say(
-                    "Scope::Selection 不该走到这条分支",
-                    "Scope::Selection should not reach notes_in_scope",
-                ),
-            ))
-        }
+    match scope {
+        Scope::All => Ok(song.iter_notes().collect()),
+        Scope::Selection => Err(ErrorInfo::new(
+            ErrorCode::Internal,
+            say(
+                "Scope::Selection 不该走到范围展开这条分支",
+                "Scope::Selection should not reach notes_in_range",
+            ),
+        )),
         Scope::Rect {
             tick_from,
             layer_from,
@@ -4794,19 +5279,320 @@ fn notes_in_scope(
                     "range bounds must have to >= from",
                 ));
             }
-            song.notes_in_rect(*tick_from, *layer_from, *tick_to, *layer_to)
+            Ok(song.notes_in_rect(*tick_from, *layer_from, *tick_to, *layer_to))
         }
-    };
+    }
+}
+
+/// 按范围 + 条件摘格子。三个数分开报：命中几格、摘掉几格、锁定层里有几格没敢动。
+/// 只报「删了 N 格」会把后两件事读成同一件——尤其条件写窄了的时候，人以为范围里全清了。
+/// 一格都不命中时**不开事务**：撤销列表和 `rev` 不该因为一次空删动一下。
+fn remove_in_scope(
+    state: &mut EditorState,
+    scope: &Scope,
+    filter: Option<&NoteFilter>,
+    label: Option<&str>,
+) -> Result<(Option<Data>, String), ErrorInfo> {
+    if matches!(scope, Scope::Selection) {
+        return Err(bad(
+            "remove_cells 的 scope 只认 all / rect：浮动选区里的音符已经离开网格了，\
+             放回去用 place_selection（或 select target=none），要摘网格上的请用 all 或 rect",
+            "remove_cells accepts scope=all or rect: the floating selection already left the \
+             grid - put it back with place_selection (or select target=none)",
+        ));
+    }
+    let owned = filter.cloned().unwrap_or_default();
+    check_filter(state, &owned)?;
+    let raw = notes_in_range(state, scope)?;
+    let locked = state.doc.song.locked_layers();
+    let mut targets = Vec::new();
+    let mut matched = 0usize;
     let mut skipped = 0usize;
-    let out = raw
-        .into_iter()
-        .filter(|(_, layer, _)| {
-            let is_locked = locked.get(*layer as usize).copied().unwrap_or(false);
-            skipped += usize::from(is_locked);
-            !is_locked
-        })
-        .collect();
-    Ok((out, skipped))
+    for (tick, layer, note) in &raw {
+        if !owned.matches(note.instrument, note.key, note.velocity, (MC_KEY_MIN, MC_KEY_MAX)) {
+            continue;
+        }
+        matched += 1;
+        if locked.get(*layer as usize).copied().unwrap_or(false) {
+            skipped += 1;
+            continue;
+        }
+        targets.push((*tick, *layer));
+    }
+    if matched > MAX_CELLS_PER_CALL {
+        return Err(too_many(matched));
+    }
+    let scope_line = scope_label(scope);
+    if matched == 0 {
+        let scanned = raw.len();
+        return Ok((
+            None,
+            say(
+                format!("{scope_line}：范围内 {scanned} 格，没有一格符合条件，未改动"),
+                format!("{scope_line}: {scanned} cells in range, none matched; nothing changed"),
+            ),
+        ));
+    }
+    let mut tx = state.doc.begin(
+        label
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| say("删除音符", "Remove notes")),
+    );
+    for (tick, layer) in &targets {
+        tx.watch(*tick, *layer);
+    }
+    for (tick, layer) in &targets {
+        tx.song().remove(*tick, *layer);
+    }
+    tx.commit();
+    let removed = targets.len();
+    let mut line = if owned.is_unrestricted() {
+        say(
+            format!("{scope_line}：命中 {matched} 格，已摘 {removed} 格"),
+            format!("{scope_line}: {matched} matched, {removed} removed"),
+        )
+    } else {
+        let cond = filter_label(&owned);
+        say(
+            format!("{scope_line}（条件 {cond}）：命中 {matched} 格，已摘 {removed} 格"),
+            format!("{scope_line} (filter {cond}): {matched} matched, {removed} removed"),
+        )
+    };
+    if skipped > 0 {
+        line.push_str(&locked_skip_line(skipped));
+    }
+    Ok((None, line))
+}
+
+/// `mode=run`：一张档位表按「段内第几格」铺开，一次调用写完一条渐强／渐弱线。
+///
+/// 段的口径和 `get_notes` 的 `view=runs` 同源（同层、同乐器、同音高、tick 连续），所以「先问
+/// 一遍 runs、再照那个形状写」两头对得上。超出表长的那一段复用最后一档，因为线的尾巴通常
+/// 就该停在那儿；回执会把「有多少格是靠复用填的」说出来，免得人以为表被截断了。
+fn batch_field_by_run(
+    state: &mut EditorState,
+    field: BatchField,
+    value: Option<i32>,
+    values: Option<&[i32]>,
+    scope: &Scope,
+    label: Option<&str>,
+) -> Result<(Option<Data>, String), ErrorInfo> {
+    if value.is_some() {
+        return Err(bad(
+            "mode=run 只吃 values 那张表：value 也给了就不知道听哪份。改一个数请用 mode=set / add",
+            "mode=run reads values only: value is also given, so which one wins is unclear - for a single number use mode=set or add",
+        ));
+    }
+    let steps = match values {
+        None => {
+            return Err(bad(
+                "mode=run 要的是 values 那张档位表：段里第 1、2、3… 格各写多少。改一个数请用 mode=set / add + value",
+                "mode=run needs values: the level for position 1, 2, 3... inside each run. For one number use mode=set or add with value",
+            ))
+        }
+        Some([]) => {
+            return Err(bad(
+                "values 是空的：按段铺至少要一档",
+                "values is empty: run mode needs at least one level",
+            ))
+        }
+        Some(steps) => steps,
+    };
+    if matches!(scope, Scope::Selection) {
+        return Err(bad(
+            "mode=run 的 scope 只认 all / rect：浮动选区里的音符已经离开网格，没有「段内第几格」可数",
+            "mode=run accepts scope=all or rect: the floating selection already left the grid, so there is no run position to count",
+        ));
+    }
+    // 范围校验只有 notes_in_range 那一处；拿它顺手把边界框喂给分段，两头不会算出两个范围。
+    let raw = notes_in_range(state, scope)?;
+    if raw.is_empty() {
+        return Ok((
+            None,
+            say(
+                format!("{}：范围里没有音符，未改动", scope_label(scope)),
+                format!("{}: no notes in range, nothing changed", scope_label(scope)),
+            ),
+        ));
+    }
+    let (tf, tt) = raw
+        .iter()
+        .fold((u32::MAX, 0u32), |(lo, hi), (tick, ..)| (lo.min(*tick), hi.max(*tick)));
+    let (lf, lt) = raw
+        .iter()
+        .fold((u32::MAX, 0u32), |(lo, hi), (_, layer, _)| {
+            (lo.min(*layer), hi.max(*layer))
+        });
+    // 额度给满：这里要的是每一格落在第几档，不是「前 N 段」。
+    let (runs, _, _) = runs_in_rect(&state.doc.song, tf, tt, lf, lt, usize::MAX);
+    let locked = state.doc.song.locked_layers();
+    let mut targets: Vec<(u32, u32, Note, usize)> = Vec::new();
+    let mut skipped = 0usize;
+    for run in &runs {
+        if locked.get(run.layer as usize).copied().unwrap_or(false) {
+            skipped += run.cells;
+            continue;
+        }
+        for position in 0..run.cells {
+            let tick = run.tick_from + position as u32;
+            if let Some(note) = state.doc.song.get(tick, run.layer) {
+                targets.push((tick, run.layer, note.clone(), position));
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Ok((
+            None,
+            say(
+                format!(
+                    "{}：{skipped} 格全在锁定层上，一格没动",
+                    scope_label(scope)
+                ),
+                format!(
+                    "{}: all {skipped} cells sit on locked layers, none touched",
+                    scope_label(scope)
+                ),
+            ),
+        ));
+    }
+    if targets.len() > MAX_CELLS_PER_CALL {
+        return Err(too_many(targets.len()));
+    }
+    let limits = field_limits(state);
+    let (first, last) = targets
+        .iter()
+        .fold((u32::MAX, 0u32), |(lo, hi), (tick, ..)| (lo.min(*tick), hi.max(*tick)));
+    let runs_n = runs.len();
+    let label = label
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| say("批量修改", "Batch change"));
+    let mut tx = state.doc.begin(label);
+    let mut touched = 0usize;
+    let mut clamped = 0usize;
+    let mut reused = 0usize;
+    for (tick, layer, mut note, position) in targets {
+        if position >= steps.len() {
+            reused += 1;
+        }
+        let step = steps[position.min(steps.len() - 1)];
+        if apply_field(&mut note, field, false, step, limits) {
+            clamped += 1;
+        }
+        touched += 1;
+        tx.watch(tick, layer);
+        tx.song().set(tick, layer, note);
+    }
+    tx.commit();
+    let mut line = change_line(field_name(field), touched, clamped, false, skipped);
+    if reused > 0 {
+        line.push_str(&say(
+            format!(
+                "；超出表长 {reused} 格，沿用最后一档 {}",
+                steps[steps.len() - 1]
+            ),
+            format!(
+                "; {reused} past the table kept the last level {}",
+                steps[steps.len() - 1]
+            ),
+        ));
+    }
+    // 范围与段数得复述：档位是「段内第几格」，人要先认出铺的是哪一段，才校验得了结果。
+    let scope_line = scope_label(scope);
+    line.push_str(&say(
+        format!("；范围 {scope_line}，{runs_n} 段铺开落在 tick {first}..={last}"),
+        format!("; {scope_line}: {runs_n} runs spread over tick {first}..={last}"),
+    ));
+    Ok((None, line))
+}
+
+/// 条件里的数先验一遍：拼错的键号、不存在的音色、上下界反了都得当场说，
+/// 不能退化成「命中 0 格」——那会把一个笔误读成「这段本来就没东西」。
+fn check_filter(state: &EditorState, filter: &NoteFilter) -> Result<(), ErrorInfo> {
+    if let Some(instrument) = filter.instrument {
+        check_instrument(state, instrument)?;
+    }
+    let bounds = [
+        ("key_from", filter.key_from, KEY_MAX),
+        ("key_to", filter.key_to, KEY_MAX),
+        ("velocity_min", filter.velocity_min, VEL_MAX),
+        ("velocity_max", filter.velocity_max, VEL_MAX),
+    ];
+    for (name, value, max) in bounds {
+        if let Some(value) = value {
+            if value > max {
+                return Err(out_of_range(
+                    format!("{name} {value} 超出 0..={max}"),
+                    format!("{name} {value} is outside 0..={max}"),
+                ));
+            }
+        }
+    }
+    if let (Some(low), Some(high)) = (filter.key_from, filter.key_to) {
+        if low > high {
+            return Err(bad(
+                format!("key_from {low} 大于 key_to {high}，这一条永远不成立"),
+                format!("key_from {low} > key_to {high} can never match"),
+            ));
+        }
+    }
+    if let (Some(low), Some(high)) = (filter.velocity_min, filter.velocity_max) {
+        if low > high {
+            return Err(bad(
+                format!("velocity_min {low} 大于 velocity_max {high}，这一条永远不成立"),
+                format!("velocity_min {low} > velocity_max {high} can never match"),
+            ));
+        }
+    }
+    if filter.outside_mc_range == Some(false) {
+        return Err(bad(
+            "outside_mc_range 只有 true 有意义：要「落在 33..=57 之内」请用 key_from / key_to",
+            "outside_mc_range is only meaningful as true; use key_from / key_to for the inside",
+        ));
+    }
+    Ok(())
+}
+
+/// 范围那一半的自述，和 `filter_label` 拼成一句能复述请求原文的话。
+fn scope_label(scope: &Scope) -> String {
+    match scope {
+        Scope::All => say("整首歌", "whole song"),
+        Scope::Selection => say("浮动选区", "floating selection"),
+        Scope::Rect {
+            tick_from,
+            layer_from,
+            tick_to,
+            layer_to,
+        } => say(
+            format!("tick {tick_from}..={tick_to} × 层 {layer_from}..={layer_to}"),
+            format!("ticks {tick_from}..={tick_to} x layers {layer_from}..={layer_to}"),
+        ),
+    }
+}
+
+/// 字段名直接用协议里的英文 token，和 `change_line` 一个口径：中文句子也写英文字段名。
+fn filter_label(filter: &NoteFilter) -> String {
+    let mut parts = Vec::new();
+    if let Some(instrument) = filter.instrument {
+        parts.push(format!("instrument={instrument}"));
+    }
+    if filter.key_from.is_some() || filter.key_to.is_some() {
+        parts.push(format!(
+            "key {}..={}",
+            filter.key_from.unwrap_or(0),
+            filter.key_to.unwrap_or(KEY_MAX)
+        ));
+    }
+    if filter.velocity_min.is_some() || filter.velocity_max.is_some() {
+        parts.push(format!(
+            "velocity {}..={}",
+            filter.velocity_min.unwrap_or(0),
+            filter.velocity_max.unwrap_or(VEL_MAX)
+        ));
+    }
+    if filter.outside_mc_range == Some(true) {
+        parts.push(format!("outside {MC_KEY_MIN}..={MC_KEY_MAX}"));
+    }
+    parts.join(", ")
 }
 
 #[cfg(test)]
@@ -4921,6 +5707,9 @@ mod tests {
                 layer_to: None,
                 ticks_per_bar: None,
                 bars: None,
+                limit: None,
+                max_bytes: None,
+                view: None,
             },
         );
         assert!(out.ok, "{:?}", out.error);
@@ -4970,6 +5759,9 @@ mod tests {
                 layer_to: None,
                 ticks_per_bar: None,
                 bars: None,
+                limit: None,
+                max_bytes: None,
+                view: None,
             },
         );
         assert!(out.ok, "{:?}", out.error);
@@ -5335,6 +6127,9 @@ mod tests {
             layer_to: None,
             ticks_per_bar: None,
             bars: None,
+            limit: None,
+            max_bytes: None,
+            view: None,
         });
         assert!(out.ok, "{:?}", out.error);
         let cells = match out.data.as_ref().expect("读音符必带 data") {
@@ -5352,6 +6147,9 @@ mod tests {
             layer_to: None,
             ticks_per_bar: None,
             bars: None,
+            limit: None,
+            max_bytes: None,
+            view: None,
         });
         assert!(out.ok, "{:?}", out.error);
         assert!(
@@ -5367,10 +6165,420 @@ mod tests {
             layer_to: None,
             ticks_per_bar: None,
             bars: None,
+            limit: None,
+            max_bytes: None,
+            view: None,
         });
         assert!(!out.ok, "显式给反的区间不能静默读空");
         assert_eq!(code(&out), ErrorCode::BadArgument);
     }
+
+    /// 读音符用例的公共部分：区间一律给全曲，只换形状和预算。
+    fn ask_notes(
+        h: &mut Harness,
+        view: NoteView,
+        limit: Option<usize>,
+        max_bytes: Option<usize>,
+    ) -> Outcome {
+        h.run(&Op::GetNotes {
+            tick_from: None,
+            tick_to: None,
+            layer_from: None,
+            layer_to: None,
+            ticks_per_bar: None,
+            bars: None,
+            limit,
+            max_bytes,
+            view: Some(view),
+        })
+    }
+
+    /// 造一首 `rows` 拍 × `layers` 层的谱：每拍每层一格，好把预算卡在「正中间」。
+    fn fill_grid(h: &mut Harness, rows: u32, layers: u32) {
+        h.ensure_layers(layers as usize);
+        let cells: Vec<CellNote> = (0..rows)
+            .flat_map(|tick| {
+                (0..layers).map(move |layer| cell(tick, layer, 1, 40 + layer as u8 % 16))
+            })
+            .collect();
+        let out = h.run(&Op::SetNotes {
+            cells,
+            label: None,
+            expect_rev: None,
+        });
+        assert!(out.ok, "{:?}", out.error);
+    }
+
+    /// 取回执的数据体：不 unwrap，断言失败时才看得见 `out.error`。
+    fn data_of(out: &Outcome) -> &Data {
+        out.data.as_ref().expect("读音符必带 data")
+    }
+
+    /// 默认额度是小的一档，而且**截断了要在回执里说**：AI 读谱正常只关心几百格，
+    /// 把两万格当默认等于把上下文烧光；更糟的是少给了还不吭声。
+    #[test]
+    fn get_notes_stops_at_the_default_budget_and_says_so() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        fill_grid(&mut h, 1_200, 2);
+
+        let out = ask_notes(&mut h, NoteView::Cells, None, None);
+        assert!(out.ok, "{:?}", out.error);
+        let Data::Notes {
+            cells,
+            truncated,
+            limit,
+            total,
+            ..
+        } = out.data.unwrap()
+        else {
+            panic!("默认形状还得是逐格：{:?}", out.error)
+        };
+        assert_eq!(cells.len(), DEFAULT_CELLS_RETURNED, "默认只回一千条");
+        assert_eq!(total, 2_400, "总数是范围里的真实格数，不是回出去的那点");
+        assert!(truncated);
+        assert_eq!(limit, DEFAULT_CELLS_RETURNED);
+        // tick 优先、同 tick 按层：截一刀要正好落在「第 500 拍结束」这种整拍上，
+        // 半拍被切走的话读谱的人会对不上小节。
+        assert_eq!((cells[0].tick, cells[0].layer), (0, 0));
+        assert_eq!(cells.last().unwrap().tick, 499);
+        let reason = out.report.message;
+        assert!(
+            reason.contains("2400") && reason.contains("limit"),
+            "截断回执要报真实总数、点名是哪一个额度卡住的：{reason}"
+        );
+        assert!(
+            !reason.contains("1048576"),
+            "没超硬上限就别提硬上限：{reason}"
+        );
+    }
+
+    /// 上限是**上限**，不是「要多少给多少」：写得比天花板还高要压回来，并且要说清压过。
+    /// 另外「limit 给了很大但字节预算先卡住」这种组合，回执必须点名真正管事的那一条。
+    #[test]
+    fn note_budgets_clamp_and_name_the_binding_constraint() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        fill_grid(&mut h, 12_000, 3);
+
+        // 一百万条 + 顶格字节预算：列式每条便宜，两万的上限先落地，所以管事的是 limit。
+        let out = ask_notes(
+            &mut h,
+            NoteView::Columns,
+            Some(1_000_000),
+            Some(MAX_NOTE_BYTES),
+        );
+        assert!(out.ok, "{:?}", out.error);
+        let Data::NoteColumns {
+            tick,
+            truncated,
+            limit,
+            total,
+            ..
+        } = data_of(&out)
+        else {
+            panic!("列式形状不对")
+        };
+        assert_eq!(*total, 36_000, "总数要说范围里真实的格数");
+        assert_eq!(*limit, MAX_CELLS_RETURNED, "条数被硬上限压回两万");
+        assert_eq!(tick.len(), MAX_CELLS_RETURNED);
+        assert!(truncated);
+        let reason = &out.report.message;
+        assert!(
+            reason.contains("36000") && reason.contains("1048576") && reason.contains("limit"),
+            "压回要说压回、总数要说总数、管事的额度要点名：{reason}"
+        );
+
+        // 字节预算更小时，管事的是它，回执得改口。
+        let out = ask_notes(&mut h, NoteView::Cells, Some(1_000), Some(8_192));
+        let Data::Notes { cells, .. } = data_of(&out) else {
+            panic!("逐格形状不对")
+        };
+        assert_eq!(cells.len(), 8_192 / BYTES_PER_NOTE_CELL);
+        let reason = &out.report.message;
+        assert!(
+            reason.contains("max_bytes") && !reason.contains("1048576"),
+            "该点名 max_bytes，而且这条没超硬上限：{reason}"
+        );
+    }
+
+    /// 列式不是另一种数据，是同一种数据的另一种写法：八条数组必须等长、逐列对得上 cells，
+    /// 而且真的省字节——省不了就说明这个形状没有存在价值。
+    #[test]
+    fn the_columns_view_is_the_same_notes_in_eight_equal_arrays() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        fill_grid(&mut h, 200, 2);
+
+        let rows = ask_notes(&mut h, NoteView::Cells, Some(400), Some(MAX_NOTE_BYTES));
+        let cols = ask_notes(&mut h, NoteView::Columns, Some(400), Some(MAX_NOTE_BYTES));
+        let Data::Notes {
+            cells, truncated, ..
+        } = data_of(&rows)
+        else {
+            panic!("cells 形状不对")
+        };
+        assert!(!truncated && cells.len() == 400);
+        let Data::NoteColumns {
+            tick,
+            layer,
+            instrument,
+            key,
+            velocity,
+            panning,
+            pitch,
+            out_of_range,
+            truncated,
+            limit,
+            total,
+        } = data_of(&cols)
+        else {
+            panic!("列式形状不对")
+        };
+        assert!(!truncated && *limit == 400 && *total == 400);
+        for (n, column) in [
+            ("tick", &tick.len()),
+            ("layer", &layer.len()),
+            ("instrument", &instrument.len()),
+            ("key", &key.len()),
+            ("velocity", &velocity.len()),
+            ("panning", &panning.len()),
+            ("pitch", &pitch.len()),
+            ("out_of_range", &out_of_range.len()),
+        ] {
+            assert_eq!(*column, cells.len(), "{n} 这条不等长");
+        }
+        for i in 0..cells.len() {
+            assert_eq!(tick[i], cells[i].tick, "第 {i} 项的 tick");
+            assert_eq!(layer[i], cells[i].layer, "第 {i} 项的 layer");
+            assert_eq!(instrument[i], cells[i].instrument);
+            assert_eq!(key[i], cells[i].key);
+            assert_eq!(velocity[i], cells[i].velocity);
+            assert_eq!(panning[i], cells[i].panning);
+            assert_eq!(pitch[i], cells[i].pitch);
+            assert_eq!(out_of_range[i], cells[i].out_of_range);
+        }
+        // 省的是字段名那份开销：整份序列化对比才是调用方真正付的字节。
+        let row_bytes = serde_json::to_string(&rows.data).unwrap().len();
+        let column_bytes = serde_json::to_string(&cols.data).unwrap().len();
+        assert!(
+            column_bytes * 4 < row_bytes * 3,
+            "列式号称省两成以上，实测 {row_bytes} → {column_bytes}"
+        );
+    }
+
+    /// 延音段：同层、同音色、同键、tick 接得上才算一段。力度和声像变了**不断段**——
+    /// 延音期内做强弱是同一件乐器在呼吸，把它拆成两段会让读的人以为换了音符。
+    #[test]
+    fn the_runs_view_groups_only_contiguous_same_pitch() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        h.ensure_layers(3);
+        let cells = vec![
+            cell(0, 0, 1, 40),
+            cell(1, 0, 1, 40),
+            cell(2, 0, 1, 40),
+            cell(5, 0, 1, 40),
+            cell(6, 0, 2, 40),
+            cell(0, 1, 1, 40),
+            cell(1, 1, 1, 40),
+            cell(2, 1, 1, 45),
+        ];
+        assert!(h
+            .run(&Op::SetNotes {
+                cells,
+                label: None,
+                expect_rev: None,
+            })
+            .ok);
+
+        let out = ask_notes(&mut h, NoteView::Runs, None, None);
+        assert!(out.ok, "{:?}", out.error);
+        let Data::NoteRuns {
+            runs,
+            truncated,
+            limit,
+            total_runs,
+            total_cells,
+        } = out.data.unwrap()
+        else {
+            panic!("段摘要形状不对：{:?}", out.error)
+        };
+        assert_eq!(total_cells, 8, "格子总数不因合成段而少报");
+        assert_eq!(limit, DEFAULT_CELLS_RETURNED);
+        assert!(!truncated);
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.layer, r.instrument, r.key, r.tick_from, r.tick_to, r.cells))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 1, 40, 0, 2, 3),
+                (1, 1, 40, 0, 1, 2),
+                (1, 1, 45, 2, 2, 1),
+                (0, 1, 40, 5, 5, 1),
+                (0, 2, 40, 6, 6, 1),
+            ],
+            "断拍、换音色、换键、换层都要分段；顺序按 tick 起处排，同 tick 按层"
+        );
+        assert_eq!((total_runs, runs.len()), (5, 5));
+
+        // 延音期内做强弱仍是同一段：力度变不断段，但起止两个值要各留住，
+        // 否则「这条延音是渐弱还是平的」这个问题在段视图里就没答案了。
+        let fade = |tick: u32, velocity: u8| CellNote {
+            tick,
+            layer: 2,
+            instrument: 1,
+            key: 50,
+            velocity: Some(velocity),
+            panning: None,
+            pitch: None,
+        };
+        assert!(h
+            .run(&Op::SetNotes {
+                cells: vec![fade(10, 100), fade(11, 70), fade(12, 40)],
+                label: None,
+                expect_rev: None,
+            })
+            .ok);
+        let out = ask_notes(&mut h, NoteView::Runs, None, None);
+        let Data::NoteRuns { runs, .. } = out.data.unwrap() else {
+            panic!("段摘要形状不对")
+        };
+        let last = runs.last().expect("该有新的一段");
+        assert_eq!(
+            (last.layer, last.tick_from, last.tick_to, last.cells),
+            (2, 10, 12, 3),
+            "力度变化不该把一段切成三段"
+        );
+        assert_eq!(
+            (last.velocity_from, last.velocity_to),
+            (100, 40),
+            "段内两端力度各留一个值"
+        );
+    }
+
+    /// 段的字节估算按「一段一格」量：那是同载荷下最贵的一档，估算要是连它都兜不住，
+    /// 说好 128 KiB 实际吐 300 KiB 这种事就没人能提前发现。
+    #[test]
+    fn the_runs_view_still_counts_every_run_when_cut() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        // 每拍一格、隔一拍断：2000 段，段数比格数一点不少。
+        let cells: Vec<CellNote> = (0..2_000u32).map(|i| cell(i * 2, 0, 1, 40)).collect();
+        assert!(h
+            .run(&Op::SetNotes {
+                cells,
+                label: None,
+                expect_rev: None,
+            })
+            .ok);
+
+        let out = ask_notes(&mut h, NoteView::Runs, Some(10), None);
+        let Data::NoteRuns {
+            runs,
+            truncated,
+            total_runs,
+            total_cells,
+            ..
+        } = out.data.unwrap()
+        else {
+            panic!("段摘要形状不对")
+        };
+        assert_eq!(runs.len(), 10, "limit 在段视图里数的是段");
+        assert!(truncated);
+        assert_eq!((total_runs, total_cells), (2_000, 2_000), "截断了也要数到末了");
+        assert!(
+            out.report.message.contains("2000") && out.report.message.contains("limit"),
+            "段与格两个数都要报：{}",
+            out.report.message
+        );
+    }
+
+    /// `bars` / `ticks_per_bar` 的小节文字只长在 cells 形状上。别的形状下它们仍然
+    /// 只管区间——这一点必须说出来，否则「我要了 bars 怎么没有」要靠猜。
+    #[test]
+    fn the_bar_text_view_is_cells_only_and_says_so() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        fill_grid(&mut h, 40, 1);
+
+        let out = h.run(&Op::GetNotes {
+            tick_from: None,
+            tick_to: None,
+            layer_from: None,
+            layer_to: None,
+            ticks_per_bar: Some(12),
+            bars: Some([0, 1]),
+            limit: None,
+            max_bytes: None,
+            view: Some(NoteView::Columns),
+        });
+        assert!(out.ok, "{:?}", out.error);
+        let Data::NoteColumns { tick, total, .. } = out.data.unwrap() else {
+            panic!("列式形状不对")
+        };
+        assert_eq!(total, 24, "bars 定的是区间：第 0、1 节各 12 格");
+        assert_eq!((tick.first().copied(), tick.last().copied()), (Some(0), Some(23)), "两头都含");
+        assert!(
+            out.report.message.contains("cells"),
+            "要一句点名 view=cells 的话：{}",
+            out.report.message
+        );
+    }
+
+    /// 每条目字节估算是折算条数用的，估歪了等于预算说谎。这里拿 `serde_json` 实测，
+    /// 三档形状各自摊到每一条的字节数落进 ±40% 才算这条常数还活着。
+    #[test]
+    fn the_note_byte_estimate_tracks_the_real_payload() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        h.ensure_layers(2);
+        // 隔一拍断一次：段视图里每条就是一段一格，那是同样载荷最贵的一档，
+        // 估算要是连它都兜不住，「说好 128 KiB 实际吐 300 KiB」就没人能提前发现。
+        let cells: Vec<CellNote> = (0..2_000u32)
+            .flat_map(|i| [cell(i * 2, 0, 1, 40), cell(i * 2, 1, 1, 48)])
+            .collect();
+        assert!(h
+            .run(&Op::SetNotes {
+                cells,
+                label: None,
+                expect_rev: None,
+            })
+            .ok);
+
+        let measure = |h: &mut Harness, view: NoteView| -> (usize, usize) {
+            let out = ask_notes(h, view, Some(MAX_CELLS_RETURNED), Some(MAX_NOTE_BYTES));
+            let data = out.data.expect("读得出就该有数据");
+            let items = match &data {
+                Data::Notes { cells, .. } => cells.len(),
+                Data::NoteColumns { tick, .. } => tick.len(),
+                Data::NoteRuns { runs, .. } => runs.len(),
+                other => panic!("形状不对：{other:?}"),
+            };
+            (serde_json::to_string(&data).unwrap().len(), items)
+        };
+
+        for (view, est) in [
+            (NoteView::Cells, BYTES_PER_NOTE_CELL),
+            (NoteView::Columns, BYTES_PER_NOTE_COLUMN),
+            (NoteView::Runs, BYTES_PER_NOTE_RUN),
+        ] {
+            let (bytes, items) = measure(&mut h, view);
+            let per = bytes / items.max(1);
+            assert!(
+                per * 10 <= est * 14 && est * 10 <= per * 14,
+                "{view:?} 实测每条 {per} 字节，估算 {est} 差过两成（{bytes} / {items}）"
+            );
+        }
+    }
+
 
     /// 按小节读的要拿到音名而不是键号：39 心算成「A3 那一档」这种事，错了只有耳朵能发现，
     /// 而写进去和读回来用的是同一张表，逐行对比也对得上。空小节同样占一行——
@@ -5395,6 +6603,9 @@ mod tests {
             layer_to: None,
             ticks_per_bar: None,
             bars: Some([0, 1]),
+            limit: None,
+            max_bytes: None,
+            view: None,
         });
         assert!(out.ok, "{:?}", out.error);
         let view = match out.data.as_ref().expect("读音符必带 data") {
@@ -5435,6 +6646,9 @@ mod tests {
             layer_to: None,
             ticks_per_bar: None,
             bars: None,
+            limit: None,
+            max_bytes: None,
+            view: None,
         });
         assert!(
             matches!(out.data.as_ref(), Some(Data::Notes { bar_overview, .. }) if bar_overview.is_empty())
@@ -5463,6 +6677,9 @@ mod tests {
             layer_to: None,
             ticks_per_bar: Some(12),
             bars: None,
+            limit: None,
+            max_bytes: None,
+            view: None,
         });
         assert!(out.ok, "{:?}", out.error);
         let view = match out.data.as_ref().expect("读音符必带 data") {
@@ -5491,6 +6708,9 @@ mod tests {
                 layer_to: None,
                 ticks_per_bar: None,
                 bars,
+                limit: None,
+                max_bytes: None,
+                view: None,
             })
         };
 
@@ -5593,7 +6813,8 @@ mod tests {
         let out = h.run(&Op::BatchField {
             field: BatchField::Velocity,
             mode: "set".into(),
-            value: 50,
+            value: Some(50),
+            values: None,
             scope: Scope::All,
             label: None,
             expect_rev: None,
@@ -5868,6 +7089,150 @@ mod tests {
         assert!(h.note(0, 2).is_none());
     }
 
+    /// 改一层属性却回声整张层表，是按层数算的白扔字节（八十来层 ≈ 十来 KB），而且调用方
+    /// 还得自己在表里找哪一行是它刚改的。现在只回声那一层，代价由 message 承担：
+    /// 层号与层名必须点名，否则回执说不出改的是谁。
+    #[test]
+    fn layer_update_echoes_only_the_layer_it_touched() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        // ClearSong 只清音符、图层原样留着，所以层号从当前层数往后接。
+        let base = h.state.doc.song.layers.len() as u32;
+        for name in ["前奏", "旋律", "打击"] {
+            let out = h.run(&Op::LayerAdd {
+                at: None,
+                name: Some(name.to_string()),
+                expect_rev: None,
+            });
+            assert!(out.ok, "{:?}", out.error);
+        }
+        let target = base + 1;
+        assert!(h
+            .run(&Op::SetNotes {
+                cells: vec![
+                    cell(0, target, 1, 40),
+                    cell(4, target, 1, 45),
+                    cell(1, target + 1, 1, 48),
+                ],
+                label: None,
+                expect_rev: None,
+            })
+            .ok);
+
+        let out = h.run(&Op::LayerUpdate {
+            index: target,
+            set: LayerSet {
+                volume: Some(70),
+                stereo: Some(40),
+                ..Default::default()
+            },
+            expect_rev: None,
+        });
+        assert!(out.ok, "{:?}", out.error);
+        let layer = match out.data.as_ref().expect("改完要带回声") {
+            Data::Layer { layer } => layer.clone(),
+            other => panic!("只该回声被改的那一层，拿到的是 {other:?}"),
+        };
+        assert_eq!(layer.index, target, "回声必须是刚改的那一层");
+        assert_eq!(layer.name, "旋律", "层名要跟着回声走，调用方不用再去查表");
+        assert_eq!(layer.volume, 70);
+        assert_eq!(layer.stereo, 40);
+        assert_eq!(layer.notes, 2, "格数是这一层自己的两格，不是全曲");
+        // 回声只剩一层，message 得说清改的是谁；措辞随界面语言变，所以只钉数据和层号。
+        assert!(
+            out.report.message.contains("旋律")
+                && out.report.message.contains(&target.to_string()),
+            "message 必须点名改的层：{}",
+            out.report.message
+        );
+    }
+
+    /// `get_layers` 以前吞掉层范围：给 34..37 照样回全 86 行，读的人只能整张表咽下去。
+    #[test]
+    fn get_layers_honours_the_layer_window() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        h.ensure_layers(6);
+        assert_eq!(h.state.doc.song.layers.len(), 6, "用例前提：补足到六层");
+        assert!(h
+            .run(&Op::SetNotes {
+                cells: vec![cell(0, 3, 1, 40), cell(4, 3, 1, 45), cell(1, 4, 1, 48)],
+                label: None,
+                expect_rev: None,
+            })
+            .ok);
+
+        let out = h.run(&Op::GetLayers {
+            layer_from: Some(3),
+            layer_to: Some(4),
+        });
+        assert!(out.ok, "{:?}", out.error);
+        let rows = match out.data.as_ref().expect("读层要有数据") {
+            Data::Layers { layers } => layers.clone(),
+            other => panic!("拿到的是 {other:?}"),
+        };
+        assert_eq!(
+            rows.iter().map(|l| l.index).collect::<Vec<_>>(),
+            vec![3, 4],
+            "只回点名的那两段"
+        );
+        assert_eq!(
+            rows.iter().map(|l| l.notes).collect::<Vec<_>>(),
+            vec![2, 1],
+            "窗口内的格数照样是真的"
+        );
+        // message 的措辞随界面语言变，所以只钉区间与总层数这两个两种语言都有的数字。
+        assert!(
+            out.report.message.contains("3..=4") && out.report.message.contains('6'),
+            "部分清单要说清回的是哪一段、总共几层：{}",
+            out.report.message
+        );
+
+        // 省略两头 = 全表，也不多说话：每行自带 index，本来就认得出自己。
+        let out = h.run(&Op::GetLayers {
+            layer_from: None,
+            layer_to: None,
+        });
+        assert!(out.ok, "{:?}", out.error);
+        match out.data.as_ref().expect("读层要有数据") {
+            Data::Layers { layers } => assert_eq!(layers.len(), 6, "省略 = 全部层"),
+            other => panic!("拿到的是 {other:?}"),
+        }
+        assert!(out.report.message.is_empty(), "全表不用额外声明：{}", out.report.message);
+
+        // 只给起点同样要说清边界落到了哪儿。
+        let out = h.run(&Op::GetLayers {
+            layer_from: Some(4),
+            layer_to: None,
+        });
+        assert!(out.ok, "{:?}", out.error);
+        match out.data.as_ref().expect("读层要有数据") {
+            Data::Layers { layers } => {
+                assert_eq!(layers.iter().map(|l| l.index).collect::<Vec<_>>(), vec![4, 5])
+            }
+            other => panic!("拿到的是 {other:?}"),
+        }
+        assert!(out.report.message.contains("4..=5"), "{}", out.report.message);
+
+        // 越界与反向区间一律拒，口径和 get_notes 一致：不能回一份悄悄缩小过的表。
+        assert_eq!(
+            code(&h.run(&Op::GetLayers {
+                layer_from: Some(3),
+                layer_to: Some(9),
+            })),
+            ErrorCode::OutOfRange
+        );
+        assert_eq!(
+            code(&h.run(&Op::GetLayers {
+                layer_from: Some(4),
+                layer_to: Some(3),
+            })),
+            ErrorCode::OutOfRange
+        );
+    }
+
     #[test]
     fn save_path_needs_directory_permission() {
         let _prefs = crate::isolate_prefs();
@@ -6107,6 +7472,45 @@ mod tests {
         let snap = snapshot(&h.state, &h.channel, true, h.state.store.active());
         assert_eq!(snap.rev, h.state.doc.song.rev);
         assert_eq!(snap.layers, h.state.doc.song.layers.len());
+    }
+
+    /// 回执要自己说清「答话的是哪个进程」：同机开好几个编辑器时，`path` 会因另存而变、
+    /// `song_session` 只跟着整首替换走，两个都认不出进程。这一格是桥接那侧对账用的凭据。
+    #[test]
+    fn every_answer_names_the_process_that_answered() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        let mine = std::process::id();
+        let Data::Pong { pid, .. } = h.run(&Op::Ping).data.expect("Ping 必带 Pong") else {
+            panic!("Ping 应回 Pong");
+        };
+        assert_eq!(pid, mine, "Pong 的 pid 就是答题这一方");
+        let snap = snapshot(&h.state, &h.channel, true, h.state.store.active());
+        assert_eq!(snap.pid, mine, "快照也要带");
+        // `open_window` 是「界面摊开了哪一扇面板」，不是窗口身份：夹具一起步就开着欢迎面板，
+        // 这一格报的是那件事，跟「这是哪首歌」无关。
+        assert_eq!(
+            snap.open_window.as_deref(),
+            Some("Greeting"),
+            "这一格说的是界面开着的面板，别拿它认工程"
+        );
+
+        // 旧版编辑器不回 pid：要读成 0（= 没说），不能让整份快照因为少一个字段散架。
+        // 走 `Data` 那一层：线格式的类型标签 `kind` 也在同一份 JSON 里，切错一个字节就验不到东西。
+        let mut text = serde_json::to_string(&Data::Snapshot(Box::new(snap)))
+            .expect("快照序列化得动");
+        let token = format!("\"pid\":{mine}");
+        let cut = text.find(&token).expect("快照里该有 pid 这一格");
+        // pid 是结构体最后一个字段，切掉它要把紧跟或紧前的那个逗号一起带走，别留下坏 JSON。
+        let head = text[..cut].trim_end_matches(',').to_string();
+        let tail = text[cut + token.len()..].trim_start_matches(',').to_string();
+        text = format!("{head}{tail}");
+        assert!(text.contains("\"kind\":\"snapshot\""), "{text}");
+        let back: Data = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        match back {
+            Data::Snapshot(legacy) => assert_eq!(legacy.pid, 0, "缺 pid 的旧帧读成「对面没说」"),
+            other => panic!("形状不对: {other:?}"),
+        }
     }
 
     /// 手写 `MidiData` 而不是拿导出器生成：`export_midi_bytes` 把所有音符都塞在通道 0 上，
@@ -6602,7 +8006,7 @@ mod tests {
         let h = Harness::new();
         let midi = midi_fixture();
         let half = ImportEnhancedOptions {
-            sustain: Some(true),
+            sustain: Some(ImportSustain::All),
             ..Default::default()
         };
         let refused = midi_effective(&h.state, &midi, None, Some(&half), false)
@@ -6617,7 +8021,7 @@ mod tests {
             Some(&ImportEnhancedOptions {
                 enabled: Some(true),
                 range_mode: Some(ImportRangeMode::Fold),
-                sustain: Some(true),
+                sustain: Some(ImportSustain::All),
                 channels: vec![ImportEnhancedChannel {
                     channel: 0,
                     transpose: Some(12),
@@ -6658,6 +8062,180 @@ mod tests {
             plan.applied_enhanced.substitutes.iter().find(|s| s.instrument == 0).map(|s| s.high),
             Some(Some(5))
         );
+    }
+
+    /// 把 0 号轨的音拉长到「值得重敲」：候选判据是平均时值 ≥2 拍、长音占比 ≥0.75（拍 = 480 分）。
+    fn long_held_midi() -> nbs_io::midi::MidiData {
+        let mut midi = midi_fixture();
+        for event in &mut midi.tracks[0].events {
+            event.until = event.pos + 1920;
+        }
+        midi.maxpos = 2400;
+        midi
+    }
+
+    /// 三态、白名单、密度档必须走完全程：入参读得进、回显读得回、而且真的改变落地的格子。
+    /// 断在任何一环都是「上了半截旋钮」——调用方拧得动，却看不见自己拧到哪。
+    #[test]
+    fn sustain_carries_a_mode_a_whitelist_and_a_density() {
+        let _prefs = crate::isolate_prefs();
+        let h = Harness::new();
+        let midi = long_held_midi();
+        let listed = ImportEnhancedOptions {
+            enabled: Some(true),
+            sustain: Some(ImportSustain::Tracks),
+            // 乱序 + 重复：白名单是个集合，回显不该把这些原样吐回去。
+            sustain_tracks: vec![1, 0, 1],
+            sustain_fade: Some(false),
+            sustain_density: Some(ImportSustainDensity::EveryTick),
+            ..Default::default()
+        };
+        let (_, enh) = midi_effective(&h.state, &midi, None, Some(&listed), false)
+            .expect("三态 + 白名单 + 密度档该读得进");
+        assert_eq!(enh.sustain, nbs_io::midi_enhanced::SustainMode::Tracks);
+        assert_eq!(enh.sustain_tracks, vec![0, 1], "白名单排序去重");
+        assert_eq!(
+            enh.sustain_density,
+            nbs_io::midi_enhanced::SustainDensity::EveryTick
+        );
+        let echo = midi_echo_enhanced(&enh);
+        assert_eq!(echo.sustain, Some(ImportSustain::Tracks), "回声不能压回 bool");
+        assert_eq!(echo.sustain_tracks, vec![0, 1], "白名单要在回声里");
+        assert_eq!(
+            echo.sustain_density,
+            Some(ImportSustainDensity::EveryTick),
+            "密度档要在回声里"
+        );
+        let text = serde_json::to_string(&echo).unwrap();
+        assert!(text.contains(r#""sustain":"tracks""#), "{text}");
+
+        // 省略密度档 = 保持现状那一档，不是「关掉延音」。
+        let (_, plain) = midi_effective(
+            &h.state,
+            &midi,
+            None,
+            Some(&ImportEnhancedOptions {
+                enabled: Some(true),
+                sustain: Some(ImportSustain::All),
+                ..Default::default()
+            }),
+            false,
+        )
+        .expect("all 不配白名单也成立");
+        assert_eq!(
+            plain.sustain_density,
+            nbs_io::midi_enhanced::SustainDensity::Measured,
+            "默认必须是实测档，否则这次改动会悄悄换掉所有人的尾音"
+        );
+        assert!(plain.sustain_tracks.is_empty(), "all 读的是全部轨，不碰白名单");
+    }
+
+    /// 密度档不是摆设：它改的是重敲落在哪些 tick，`get_notes` 数得出来。
+    #[test]
+    fn sustain_density_changes_the_cells_that_land() {
+        let _prefs = crate::isolate_prefs();
+        let h = Harness::new();
+        let counted = |density: ImportSustainDensity| {
+            let computed = midi_compute(
+                &h.state,
+                long_held_midi(),
+                "m".to_string(),
+                // 延音挂在尾音下面：`note_duration` 关着时那一条根本不走重敲分支。
+                Some(&ImportMidiOptions {
+                    note_duration: Some(true),
+                    ..Default::default()
+                }),
+                Some(&ImportEnhancedOptions {
+                    enabled: Some(true),
+                    sustain: Some(ImportSustain::All),
+                    sustain_fade: Some(false),
+                    sustain_density: Some(density),
+                    ..Default::default()
+                }),
+                false,
+            )
+            .expect("延音算得动");
+            (computed.plan.notes, computed.plan.sustain_candidates)
+        };
+        let (every_tick, candidates) = counted(ImportSustainDensity::EveryTick);
+        let (measured, _) = counted(ImportSustainDensity::Measured);
+        assert!(
+            every_tick > measured,
+            "每 tick 一块必须比实测间隔排得密：{every_tick} vs {measured}"
+        );
+        assert_eq!(candidates, vec![0], "候选只列长音轨，鼓轨那条不该进来");
+    }
+
+    /// 白名单只填「不在候选里」的轨 = 一颗都不会重敲。这不算错（候选只是提示），
+    /// 但回执要把候选列出来，否则调用方无从知道自己填的是一轨短音。
+    #[test]
+    fn a_whitelist_outside_the_candidates_still_validates() {
+        let _prefs = crate::isolate_prefs();
+        let h = Harness::new();
+        let midi = long_held_midi();
+        let (_, enh) = midi_effective(
+            &h.state,
+            &midi,
+            None,
+            Some(&ImportEnhancedOptions {
+                enabled: Some(true),
+                sustain: Some(ImportSustain::Tracks),
+                sustain_tracks: vec![1],
+                ..Default::default()
+            }),
+            false,
+        )
+        .expect("1 号轨不在候选里，但它是个合法轨号");
+        assert_eq!(enh.sustain_tracks, vec![1]);
+    }
+
+    /// 延音这一族的四条「写了等于没写」当场拒：静默 no-op 是这条面上最贵的一类 bug。
+    #[test]
+    fn the_sustain_family_refuses_to_be_silently_ignored() {
+        let _prefs = crate::isolate_prefs();
+        let h = Harness::new();
+        let midi = long_held_midi();
+        let refused = |enhanced: &ImportEnhancedOptions| -> (ErrorCode, String) {
+            let error = midi_effective(&h.state, &midi, None, Some(enhanced), false)
+                .expect_err("该拒");
+            (error.code, error.message)
+        };
+        let on = ImportSustain::All;
+        let (code, message) = refused(&ImportEnhancedOptions {
+            enabled: Some(true),
+            sustain_fade: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(code, ErrorCode::BadArgument, "{message}");
+        assert!(message.contains("sustain"), "{message}");
+
+        let (code, message) = refused(&ImportEnhancedOptions {
+            enabled: Some(true),
+            sustain: Some(ImportSustain::Tracks),
+            ..Default::default()
+        });
+        assert_eq!(code, ErrorCode::BadArgument, "{message}");
+        assert!(
+            message.contains("sustain_candidates"),
+            "空白的 tracks 要指路去哪填：{message}"
+        );
+
+        let (code, message) = refused(&ImportEnhancedOptions {
+            enabled: Some(true),
+            sustain: Some(on),
+            sustain_tracks: vec![0],
+            ..Default::default()
+        });
+        assert_eq!(code, ErrorCode::BadArgument, "{message}");
+
+        let (code, message) = refused(&ImportEnhancedOptions {
+            enabled: Some(true),
+            sustain: Some(ImportSustain::Tracks),
+            sustain_tracks: vec![9],
+            ..Default::default()
+        });
+        assert_eq!(code, ErrorCode::OutOfRange, "{message}");
+        assert!(message.contains("0..=1"), "要说清这文件只有两条轨：{message}");
     }
 
     /// 下载那一下只能人自己在窗口里勾：三条要下载的都得它，报错要说清该谁去勾。
@@ -6876,5 +8454,580 @@ mod tests {
             .message
             .contains(&say("一次只跑一个", "only one runs at a time")));
         let _ = slot;
+    }
+
+    /// 摆一颗不带事务的音符：用例只关心这一次删除看到什么，起点自己铺最省事。
+    fn put(h: &mut Harness, tick: u32, layer: u32, instrument: u8, key: u8, velocity: u8) {
+        h.state.doc.song.set(
+            tick,
+            layer,
+            Note {
+                instrument,
+                key,
+                velocity,
+                panning: 100,
+                pitch: 0,
+            },
+        );
+        h.state.doc.song.recalculate();
+    }
+
+    fn lock_layer(h: &mut Harness, index: u32) {
+        let out = h.run(&Op::LayerUpdate {
+            index,
+            set: LayerSet {
+                lock: Some("locked".into()),
+                ..Default::default()
+            },
+            expect_rev: None,
+        });
+        assert!(out.ok, "{:?}", out.error);
+    }
+
+    fn rect(tick_to: u32, layer_to: u32) -> Scope {
+        Scope::Rect {
+            tick_from: 0,
+            layer_from: 0,
+            tick_to,
+            layer_to,
+        }
+    }
+
+    fn remove(scope: Option<Scope>, filter: Option<NoteFilter>, cells: Vec<(u32, u32)>) -> Op {
+        Op::RemoveCells {
+            cells,
+            scope,
+            filter,
+            label: None,
+            expect_rev: None,
+        }
+    }
+
+    /// 按范围删的三个数必须分开：命中 = 范围里符合条件的所有格子（含锁定层那些没敢动的），
+    /// 摘掉 = 真从网格上下来的，跳过 = 因为锁定层留着的。合成一个数的话
+    /// 「删了 3 个」会让人以为锁定层也清了。
+    #[test]
+    fn remove_by_scope_counts_matched_removed_and_locked() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        h.ensure_layers(3);
+        put(&mut h, 0, 0, 1, 40, 100);
+        put(&mut h, 8, 1, 1, 45, 100);
+        put(&mut h, 40, 0, 1, 40, 100); // tick 在段外
+        put(&mut h, 0, 2, 1, 40, 100); // 层在段内，但锁着
+        lock_layer(&mut h, 2);
+
+        let out = h.run(&remove(Some(rect(31, 2)), None, vec![]));
+        assert!(out.ok, "{:?}", out.error);
+        assert!(h.note(0, 0).is_none() && h.note(8, 1).is_none(), "段内的该没了");
+        assert!(h.note(40, 0).is_some(), "段外的不该动");
+        assert!(h.note(0, 2).is_some(), "锁定层的不该动");
+        let message = &out.report.message;
+        assert!(
+            message.contains("3 matched") && message.contains("2 removed"),
+            "命中 3（含锁定那颗）、摘掉 2：{message}"
+        );
+        assert!(
+            message.contains('1') && message.contains("locked"),
+            "锁定层跳过 1 要单独说一句：{message}"
+        );
+        assert_eq!(out.report.cells_changed, 2, "变更量只数真下来的");
+    }
+
+    /// 条件之间是「与」；`outside_mc_range` 是唯一那条两个方向的（低于下界**或**高于上界），
+    /// 单段区间表达不了，所以它得自己验一遍——写错优先级就会变成「只删偏低的那些」。
+    #[test]
+    fn remove_by_scope_filters_are_anded_and_outside_is_two_directions() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        h.ensure_layers(1);
+        put(&mut h, 0, 0, 1, 40, 10); // 轻
+        put(&mut h, 1, 0, 1, 40, 90); // 响
+        put(&mut h, 2, 0, 3, 40, 10); // 轻，但换了个音色
+        let out = h.run(&remove(
+            Some(Scope::All),
+            Some(NoteFilter {
+                velocity_max: Some(20),
+                ..Default::default()
+            }),
+            vec![],
+        ));
+        assert!(out.ok, "{:?}", out.error);
+        assert!(
+            h.note(0, 0).is_none() && h.note(2, 0).is_none() && h.note(1, 0).is_some(),
+            "力度 ≤20 的两颗该走，响的那颗该留"
+        );
+        assert!(
+            out.report.message.contains("velocity 0..=20"),
+            "条件要复述在回执里：{}",
+            out.report.message
+        );
+
+        // 再加一条音色条件：轻音符里只动 instrument=1 那颗，instrument=3 那颗该留着。
+        put(&mut h, 3, 0, 1, 40, 10);
+        put(&mut h, 4, 0, 3, 40, 10);
+        let out = h.run(&remove(
+            Some(Scope::All),
+            Some(NoteFilter {
+                velocity_max: Some(20),
+                instrument: Some(1),
+                ..Default::default()
+            }),
+            vec![],
+        ));
+        assert!(out.ok, "{:?}", out.error);
+        assert!(h.note(3, 0).is_none(), "音色对得上的轻音符该走");
+        assert!(h.note(4, 0).is_some(), "音色不符的轻音符不该动");
+        assert!(
+            out.report.message.contains("instrument=1, velocity 0..=20"),
+            "两条条件都要复述：{}",
+            out.report.message
+        );
+
+        // 超出 MC 音域：偏低（<33）和偏高（>57）都得算，键 45 在域内不该动。
+        h.empty_song();
+        put(&mut h, 0, 0, 1, 20, 100);
+        put(&mut h, 1, 0, 1, 70, 100);
+        put(&mut h, 2, 0, 1, 45, 100);
+        let out = h.run(&remove(
+            Some(Scope::All),
+            Some(NoteFilter {
+                outside_mc_range: Some(true),
+                ..Default::default()
+            }),
+            vec![],
+        ));
+        assert!(out.ok, "{:?}", out.error);
+        assert!(
+            h.note(0, 0).is_none() && h.note(1, 0).is_none() && h.note(2, 0).is_some(),
+            "两个方向都该摘，域内那颗不该动"
+        );
+    }
+
+    /// 一格都没命中时**不开事务**：撤销表多一条空改动、`rev` 往前跳一格，都是在让调用方
+    /// 以为「这里发生过什么」。回执要说清扫了多少格。
+    #[test]
+    fn remove_by_scope_that_hits_nothing_leaves_the_song_untouched() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        put(&mut h, 0, 0, 1, 40, 100);
+        put(&mut h, 1, 0, 1, 41, 100);
+        let rev = h.state.doc.song.rev;
+        let history = h.state.doc.history.len();
+        let out = h.run(&remove(
+            Some(rect(31, 0)),
+            Some(NoteFilter {
+                velocity_max: Some(5),
+                ..Default::default()
+            }),
+            vec![],
+        ));
+        assert!(out.ok, "{:?}", out.error);
+        assert!(h.note(0, 0).is_some() && h.note(1, 0).is_some(), "一颗都不该动");
+        assert_eq!(h.state.doc.song.rev, rev, "空删不该推进 rev");
+        assert_eq!(h.state.doc.history.len(), history, "空删不该进撤销表");
+        assert_eq!(out.report.cells_changed, 0);
+        assert!(
+            out.report.message.contains("2") && out.report.message.contains("none matched"),
+            "要说出扫了 2 格、没一格命中：{}",
+            out.report.message
+        );
+    }
+
+    /// 说得不清楚的一律当场拒，不能退化成「命中 0 格」——那会把笔误读成「这段本来没东西」。
+    #[test]
+    fn remove_by_scope_rejects_ambiguous_or_impossible_conditions() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        put(&mut h, 0, 0, 1, 40, 100);
+
+        // 每一条都要点名「为什么不行」：只比对错误码的话，两桩不同的事会共用同一个码
+        // （漏了 scope 的 filter 和空 cells 都是 bad_argument），改错一处测试照样绿。
+        let cases: Vec<(Op, ErrorCode, &str, &str)> = vec![
+            (
+                remove(Some(rect(8, 0)), None, vec![(3, 0)]),
+                ErrorCode::BadArgument,
+                "cells 和 scope 同时给",
+                "cells and scope",
+            ),
+            (
+                remove(
+                    None,
+                    Some(NoteFilter {
+                        velocity_max: Some(1),
+                        ..Default::default()
+                    }),
+                    vec![],
+                ),
+                ErrorCode::BadArgument,
+                "filter 没配 scope",
+                "filter goes with scope",
+            ),
+            (
+                remove(
+                    None,
+                    Some(NoteFilter {
+                        velocity_max: Some(1),
+                        ..Default::default()
+                    }),
+                    vec![(0, 0)],
+                ),
+                ErrorCode::BadArgument,
+                "逐格那一支配 filter",
+                "filter goes with scope",
+            ),
+            (
+                remove(Some(Scope::Selection), None, vec![]),
+                ErrorCode::BadArgument,
+                "scope=selection 不该收",
+                "scope=all or rect",
+            ),
+            (
+                remove(
+                    Some(Scope::All),
+                    Some(NoteFilter {
+                        instrument: Some(25),
+                        ..Default::default()
+                    }),
+                    vec![],
+                ),
+                ErrorCode::OutOfRange,
+                "本工程没有这个音色",
+                "Instrument 25 does not exist",
+            ),
+            (
+                remove(
+                    Some(Scope::All),
+                    Some(NoteFilter {
+                        key_from: Some(50),
+                        key_to: Some(40),
+                        ..Default::default()
+                    }),
+                    vec![],
+                ),
+                ErrorCode::BadArgument,
+                "上下界反了",
+                "can never match",
+            ),
+            (
+                remove(
+                    Some(Scope::All),
+                    Some(NoteFilter {
+                        outside_mc_range: Some(false),
+                        ..Default::default()
+                    }),
+                    vec![],
+                ),
+                ErrorCode::BadArgument,
+                "outside=false 没意义",
+                "only meaningful as true",
+            ),
+            (
+                remove(
+                    Some(Scope::All),
+                    Some(NoteFilter {
+                        velocity_max: Some(200),
+                        ..Default::default()
+                    }),
+                    vec![],
+                ),
+                ErrorCode::OutOfRange,
+                "力度上界超了模型的数",
+                "velocity_max 200 is outside 0..=100",
+            ),
+            (
+                remove(
+                    Some(Scope::Rect {
+                        tick_from: 8,
+                        layer_from: 0,
+                        tick_to: 0,
+                        layer_to: 0,
+                    }),
+                    None,
+                    vec![],
+                ),
+                ErrorCode::BadArgument,
+                "范围的 to 小于 from",
+                "to >= from",
+            ),
+        ];
+        for (op, want, why, needle) in cases {
+            let out = h.run(&op);
+            assert_eq!(code(&out), want, "{why}：{out:?}");
+            let reason = out.error.expect("被拒要有原因").message;
+            assert!(reason.contains(needle), "{why}：回执要点名原因，实际 {reason}");
+            assert!(h.note(0, 0).is_some(), "{why}：被拒也不该动到音符");
+        }
+        assert_eq!(h.state.doc.song.get(0, 0).unwrap().velocity, 100);
+    }
+
+    fn batch(
+        field: BatchField,
+        mode: &str,
+        value: Option<i32>,
+        values: Option<Vec<i32>>,
+        scope: Scope,
+    ) -> Op {
+        Op::BatchField {
+            field,
+            mode: mode.into(),
+            value,
+            values,
+            scope,
+            label: None,
+            expect_rev: None,
+        }
+    }
+
+    /// `mode=run` 的档位说的是「段内第几格」，每换一段重新从表头起——这是它和 `mode=set`
+    /// 唯一的区别，所以用例一次摆两条段：长的那条尾巴复用最后一档，短的那条只吃前两档。
+    #[test]
+    fn batch_field_run_lays_the_table_on_each_run() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        h.ensure_layers(2);
+        for tick in 0..6u32 {
+            put(&mut h, tick, 0, 1, 40, 100);
+        }
+        for tick in 8..10u32 {
+            put(&mut h, tick, 1, 3, 52, 100);
+        }
+        put(&mut h, 40, 0, 1, 40, 100);
+
+        let out = h.run(&batch(
+            BatchField::Velocity,
+            "run",
+            None,
+            Some(vec![20, 40, 60, 80, 90]),
+            rect(31, 1),
+        ));
+        assert!(out.ok, "{:?}", out.error);
+        for (tick, want) in [20u8, 40, 60, 80, 90, 90].iter().enumerate() {
+            assert_eq!(
+                h.note(tick as u32, 0).map(|n| n.velocity),
+                Some(*want),
+                "第一条段的第 {} 格该取第 {} 档",
+                tick + 1,
+                tick + 1
+            );
+        }
+        assert_eq!(
+            h.note(8, 1).map(|n| n.velocity),
+            Some(20),
+            "第二条段该从表头重新起"
+        );
+        assert_eq!(h.note(9, 1).map(|n| n.velocity), Some(40));
+        assert_eq!(
+            h.note(40, 0).map(|n| n.velocity),
+            Some(100),
+            "范围外的不该动"
+        );
+        assert_eq!(out.report.cells_changed, 8, "8 格真改了值");
+        assert!(
+            out.report.message.contains("8 notes") && out.report.message.contains("2 runs"),
+            "改动格数和段数都要说：{}",
+            out.report.message
+        );
+        assert!(
+            out.report.message.contains("1 past the table kept the last level 90"),
+            "靠复用填上的那一格要单独说：{}",
+            out.report.message
+        );
+        assert!(
+            out.report.message.contains("ticks 0..=31 x layers 0..=1"),
+            "范围要复述在回执里：{}",
+            out.report.message
+        );
+
+        // 隔 tick 的音各成一段，所以那种「稀疏的线」只会吃到第一档。这是按段铺的口径本身，
+        // 不是漏了格子：要一条连续的线得先填密，或者逐格点名改用 set_notes。
+        h.empty_song();
+        for tick in (0..6u32).step_by(2) {
+            put(&mut h, tick, 0, 1, 40, 100);
+        }
+        let out = h.run(&batch(
+            BatchField::Velocity,
+            "run",
+            None,
+            Some(vec![20, 40, 60]),
+            rect(9, 0),
+        ));
+        assert!(out.ok, "{:?}", out.error);
+        for tick in [0u32, 2, 4] {
+            assert_eq!(
+                h.note(tick, 0).map(|n| n.velocity),
+                Some(20),
+                "tick {tick} 各成一段，只吃到第一档"
+            );
+        }
+        assert!(
+            out.report.message.contains("3 runs"),
+            "三段得在回执里说出来，不然人以为铺的是一条：{}",
+            out.report.message
+        );
+    }
+
+    /// 说不清楚的形状一律当场拒，而且要在动网格之前拒：铺到一半的回执最难查。
+    /// 每一条都点名「为什么不行」——只比对错误码的话，漏了表和表是空的会共用同一个码。
+    #[test]
+    fn batch_field_run_refuses_ambiguous_shapes() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        put(&mut h, 0, 0, 1, 40, 100);
+        let rev = h.state.doc.song.rev;
+
+        let cases: Vec<(Op, &str, &str)> = vec![
+            (
+                batch(
+                    BatchField::Velocity,
+                    "run",
+                    Some(50),
+                    Some(vec![20, 40]),
+                    Scope::All,
+                ),
+                "value 和 values 同时给",
+                "which one wins",
+            ),
+            (
+                batch(BatchField::Velocity, "run", None, None, Scope::All),
+                "run 没给档位表",
+                "needs values",
+            ),
+            (
+                batch(
+                    BatchField::Velocity,
+                    "run",
+                    None,
+                    Some(vec![]),
+                    Scope::All,
+                ),
+                "档位表是空的",
+                "at least one level",
+            ),
+            (
+                batch(
+                    BatchField::Velocity,
+                    "run",
+                    None,
+                    Some(vec![20]),
+                    Scope::Selection,
+                ),
+                "run 配 selection",
+                "scope=all or rect",
+            ),
+            (
+                batch(
+                    BatchField::Velocity,
+                    "set",
+                    Some(50),
+                    Some(vec![20]),
+                    Scope::All,
+                ),
+                "set 配档位表",
+                "values belongs to mode=run",
+            ),
+            (
+                batch(BatchField::Velocity, "set", None, None, Scope::All),
+                "set 没给数",
+                "needs value",
+            ),
+            (
+                batch(BatchField::Velocity, "mul", Some(50), None, Scope::All),
+                "不认识的 mode",
+                "must be set, add or run",
+            ),
+        ];
+        for (op, why, needle) in cases {
+            let out = h.run(&op);
+            assert_eq!(code(&out), ErrorCode::BadArgument, "{why}：{out:?}");
+            let reason = out.error.expect("被拒要有原因").message;
+            assert!(reason.contains(needle), "{why}：回执要点名原因，实际 {reason}");
+        }
+        assert_eq!(
+            h.state.doc.song.get(0, 0).unwrap().velocity,
+            100,
+            "被拒的那几趟一格都不该动"
+        );
+        assert_eq!(h.state.doc.song.rev, rev, "被拒的那几趟不该推进 rev");
+    }
+
+    /// 范围里一颗音符都没有时**不开事务**：`rev` 和撤销表都不该因为一次空铺动一下。
+    #[test]
+    fn batch_field_run_over_an_empty_range_leaves_the_song_untouched() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        put(&mut h, 0, 0, 1, 40, 100);
+        let rev = h.state.doc.song.rev;
+        let history = h.state.doc.history.len();
+
+        let out = h.run(&batch(
+            BatchField::Velocity,
+            "run",
+            None,
+            Some(vec![20, 40]),
+            Scope::Rect {
+                tick_from: 40,
+                layer_from: 0,
+                tick_to: 60,
+                layer_to: 0,
+            },
+        ));
+        assert!(out.ok, "{:?}", out.error);
+        assert_eq!(out.report.cells_changed, 0);
+        assert_eq!(h.state.doc.song.rev, rev, "空铺不该推进 rev");
+        assert_eq!(h.state.doc.history.len(), history, "空铺不该进撤销表");
+        assert!(
+            out.report.message.contains("no notes in range"),
+            "要说清是范围里没东西：{}",
+            out.report.message
+        );
+    }
+
+    /// 锁定层按原版语义**跳过**：动了别层的格子、这一层的数字一个不落地报出来。
+    #[test]
+    fn batch_field_run_skips_locked_layers_and_says_so() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        h.ensure_layers(2);
+        for tick in 0..4u32 {
+            put(&mut h, tick, 0, 1, 40, 100);
+            put(&mut h, tick, 1, 1, 40, 100);
+        }
+        lock_layer(&mut h, 1);
+
+        let out = h.run(&batch(
+            BatchField::Velocity,
+            "run",
+            None,
+            Some(vec![20, 40, 60, 80]),
+            rect(3, 1),
+        ));
+        assert!(out.ok, "{:?}", out.error);
+        for (tick, want) in [20u8, 40, 60, 80].iter().enumerate() {
+            assert_eq!(
+                h.note(tick as u32, 0).map(|n| n.velocity),
+                Some(*want),
+                "没锁的那层该按档铺"
+            );
+            assert_eq!(
+                h.note(tick as u32, 1).map(|n| n.velocity),
+                Some(100),
+                "锁定层那颗不该动"
+            );
+        }
+        assert_eq!(out.report.cells_changed, 4, "变更量只数真改了的");
+        assert!(
+            out.report.message.contains("skipped 4 notes on locked layers"),
+            "锁定层跳过几格要单独说：{}",
+            out.report.message
+        );
     }
 }

@@ -161,6 +161,23 @@ pub struct NoteCell {
     pub out_of_range: bool,
 }
 
+/// 一段连续发声：同层、同音色、同键、tick 一格接一格。`get_notes` 的 `runs` 视图用它，
+/// 读整段延音时比逐格省一大半字节——代价是段内每一格只剩起止两个力度值。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NoteRun {
+    pub layer: u32,
+    pub instrument: u8,
+    pub key: u8,
+    /// 闭区间：段首格。
+    pub tick_from: u32,
+    /// 闭区间：段尾格。连续段里 `tick_to - tick_from + 1 == cells`。
+    pub tick_to: u32,
+    pub cells: usize,
+    /// 段首与段尾的力度。中间怎么分档这段看不出来，要逐格得用 `cells` 视图。
+    pub velocity_from: u8,
+    pub velocity_to: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BarOverview {
     /// 小节号，从 0 起算。
@@ -291,8 +308,14 @@ pub struct Snapshot {
     pub diagnostics: Box<Diagnostics>,
     /// 未答完的模态框数量；收起标签返回 null。非 0 时写操作会被 `modal_open` 挡下。
     pub modal_count: Option<usize>,
-    /// 当前开着的窗口名（没有就 null）——它可能握着某次操作的草稿态。
+    /// 界面**当前开着的那一扇面板**的名字（`WindowKind` 的枚举名，如 `SongInfo`），没开就 null。
+    ///
+    /// 它不是「哪个窗口」的身份，别拿它认工程：那是编辑器里唯一的一扇程序窗口，
+    /// 这里报的是程序窗**里面**摊开的面板/模态窗。认身份看 `path` + `pid`。
     pub open_window: Option<String>,
+    /// 答话这一方的进程号：`path` 认文件，这一格认进程。旧版编辑器不回，默认 0 = 没说。
+    #[serde(default)]
+    pub pid: u32,
 }
 
 /// 成功回执的数据体。
@@ -305,6 +328,11 @@ pub enum Data {
         protocol: u32,
         rev: u64,
         song_session: u64,
+        /// 答话这一方的进程号。同一台机器开着好几个编辑器时，这是唯一不会说谎的身份——
+        /// `song_session` 只说「这份工程被换过几次」，`path` 另存就会变，两个都认不出「是哪个进程」。
+        /// 旧版编辑器不回这一格，所以默认 0 = 对面没说。
+        #[serde(default)]
+        pid: u32,
     },
     Snapshot(Box<Snapshot>),
     Tabs {
@@ -316,12 +344,43 @@ pub enum Data {
         /// 因为超过上限而被截断时为 true，调用方得知道自己在看部分结果。
         truncated: bool,
         limit: usize,
+        /// 范围里的真实格数（`cells` 可能被上限截短）。有它才谈得上分页：
+        /// 不用再从文字里数「我是不是少读了」。
+        total: usize,
         /// 小节文字视图：请求里给了 `bars` 或 `ticks_per_bar` 才非空。
         /// 名字和入参的 `bars`（一对小节号）刻意错开——同一个词指两样形状会读错。
         bar_overview: Vec<BarOverview>,
     },
+    /// 同样一段格子的列式写法：字段名每列只出现一次，整段读下来比 `notes` 省一大半字节。
+    /// 八条数组等长，第 `i` 项合起来就是第 `i` 格；顺序和 `notes` 一致（tick 升序、同 tick 按层）。
+    NoteColumns {
+        tick: Vec<u32>,
+        layer: Vec<u32>,
+        instrument: Vec<u8>,
+        key: Vec<u8>,
+        velocity: Vec<u8>,
+        panning: Vec<u8>,
+        pitch: Vec<i16>,
+        out_of_range: Vec<bool>,
+        truncated: bool,
+        limit: usize,
+        total: usize,
+    },
+    /// 延音段摘要：见 [`NoteRun`]。段数与格数各自都有真实值，段数少不等于格子少。
+    NoteRuns {
+        runs: Vec<NoteRun>,
+        truncated: bool,
+        limit: usize,
+        total_runs: usize,
+        total_cells: usize,
+    },
     Layers {
         layers: Vec<LayerInfo>,
+    },
+    /// 单层回声：改完了只报被改的那一层，别每次都把整张层表推回去。
+    /// `get_layers` 才给 [`Data::Layers`] 的清单。
+    Layer {
+        layer: LayerInfo,
     },
     Selection(Box<SelectionInfo>),
     Instruments {

@@ -106,7 +106,13 @@ fn run(config: &Path, work: &Path) -> i32 {
 
     show("Ping", client.request(Op::Ping));
     show("GetSnapshot", client.request(Op::GetSnapshot));
-    show("GetLayers", client.request(Op::GetLayers));
+    show(
+        "GetLayers",
+        client.request(Op::GetLayers {
+            layer_from: None,
+            layer_to: None,
+        }),
+    );
     show("GetInstruments", client.request(Op::GetInstruments));
     show("GetDiagnostics", client.request(Op::GetDiagnostics));
     show("ListActions", client.request(Op::ListActions));
@@ -133,6 +139,9 @@ fn run(config: &Path, work: &Path) -> i32 {
             layer_to: Some(0),
             ticks_per_bar: None,
             bars: None,
+            limit: None,
+            max_bytes: None,
+            view: None,
         }),
     );
     show(
@@ -144,6 +153,9 @@ fn run(config: &Path, work: &Path) -> i32 {
             layer_to: None,
             ticks_per_bar: None,
             bars: None,
+            limit: None,
+            max_bytes: None,
+            view: None,
         }),
     );
     show(
@@ -155,6 +167,9 @@ fn run(config: &Path, work: &Path) -> i32 {
             layer_to: None,
             ticks_per_bar: None,
             bars: Some([0, 1]),
+            limit: None,
+            max_bytes: None,
+            view: None,
         }),
     );
     show(
@@ -170,7 +185,8 @@ fn run(config: &Path, work: &Path) -> i32 {
         client.request(Op::BatchField {
             field: BatchField::Velocity,
             mode: "add".into(),
-            value: 10,
+            value: Some(10),
+            values: None,
             scope: Scope::Rect {
                 tick_from: 0,
                 layer_from: 0,

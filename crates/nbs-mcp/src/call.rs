@@ -16,8 +16,8 @@ use serde_json::Value;
 use nbs_control::{Data, Op, Outcome, Playback, TabRef};
 
 use crate::params::{
-    BatchFieldArgs, ClearSong, CloseTab, Export, GetNotes, ImportMidi, InspectMidi, JobId,
-    LayerAdd, LayerIndex, LayerMove, LayerUpdate, OpenPath, RemoveCells, RevOnly, RunAction,
+    BatchFieldArgs, ClearSong, CloseTab, Export, GetLayers, GetNotes, ImportMidi, InspectMidi,
+    JobId, LayerAdd, LayerIndex, LayerMove, LayerUpdate, OpenPath, RemoveCells, RevOnly, RunAction,
     SavePath, Seek, Select, SetLoop, SetMetaArgs, SetNotes, Steps, SwitchTab, TabOnly,
     TranscribeAudio, TranscribePrepareEnv, TranscribePrepareModel, Transpose,
 };
@@ -71,7 +71,17 @@ pub fn plan(name: &str, args: &Value) -> Result<Plan, DispatchError> {
         return Ok(Plan::BridgeInfo);
     }
     let op = op_for(name, args)?;
-    let tab = typed::<TabOnly>(name, args)?.tab;
+    // `tab` 是信封字段、每条工具都可能带，所以单独从 payload 里取；把整份参数再按某个
+    // 结构读一遍的做法已经不行了——那些结构现在不收没声明过的字段。
+    let tab = match args.get("tab") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(serde_json::from_value::<TabRef>(value.clone()).map_err(|e| {
+            DispatchError::BadArgs {
+                tool: name.to_string(),
+                message: format!("tab 读不进去：{e}"),
+            }
+        })?),
+    };
     if let Some(tab) = tab {
         tab.validate().map_err(|message| DispatchError::BadArgs {
             tool: name.to_string(),
@@ -93,10 +103,6 @@ pub fn op_for(name: &str, args: &Value) -> Result<Op, DispatchError> {
         "get_snapshot" => {
             typed::<TabOnly>(name, args)?;
             Ok(Op::GetSnapshot)
-        }
-        "get_layers" => {
-            typed::<TabOnly>(name, args)?;
-            Ok(Op::GetLayers)
         }
         "get_selection" => {
             typed::<TabOnly>(name, args)?;
@@ -143,6 +149,7 @@ pub fn op_for(name: &str, args: &Value) -> Result<Op, DispatchError> {
         // 其余每条的 `Params → Op` 只有一份实现，工具面走的也是那一条。
         "run_action" => Ok(typed::<RunAction>(name, args)?.into()),
         "get_notes" => Ok(typed::<GetNotes>(name, args)?.into()),
+        "get_layers" => Ok(typed::<GetLayers>(name, args)?.into()),
         "set_notes" => Ok(typed::<SetNotes>(name, args)?.into()),
         "remove_cells" => Ok(typed::<RemoveCells>(name, args)?.into()),
         "batch_field" => Ok(typed::<BatchFieldArgs>(name, args)?.into()),
@@ -258,6 +265,7 @@ fn quoted(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::Bridge;
+    use nbs_control::NoteView;
     use serde_json::json;
 
     fn payload() -> Value {
@@ -374,6 +382,9 @@ mod tests {
                     layer_to: None,
                     ticks_per_bar: None,
                     bars: None,
+                    limit: None,
+                    max_bytes: None,
+                    view: None,
                 },
                 tab: Some(tab),
             }
@@ -461,6 +472,44 @@ mod tests {
         .is_ok());
     }
 
+    /// `sustain` 两种写法都要在命令行这一层走得通，而且折成同一个 Op：
+    /// 已发布的老 bool 不能因为字段改成三态就变成「这条命令不认」。
+    #[test]
+    fn sustain_takes_both_spellings_at_the_command_line() {
+        let read = |raw: serde_json::Value| {
+            match op_for("inspect_midi", &raw).unwrap() {
+                Op::InspectMidi { enhanced, .. } => enhanced.expect("给了 enhanced 就该有"),
+                other => panic!("转换成了别的 Op：{other:?}"),
+            }
+        };
+        let old = read(json!({"path":"a.mid","enhanced":{"enabled":true,"sustain":true}}));
+        let word = read(json!({"path":"a.mid","enhanced":{"enabled":true,"sustain":"all"}}));
+        assert_eq!(old, word, "true 与 \"all\" 必须是同一个 Op");
+        assert_eq!(old.sustain, Some(nbs_control::ImportSustain::All));
+        let off = read(json!({"path":"a.mid","enhanced":{"enabled":true,"sustain":false}}));
+        assert_eq!(off.sustain, Some(nbs_control::ImportSustain::Off));
+        let listed = read(json!({"path":"a.mid","enhanced":{
+            "enabled": true, "sustain": "tracks", "sustain_tracks": [2, 0],
+            "sustain_density": "every_tick"
+        }}));
+        assert_eq!(listed.sustain, Some(nbs_control::ImportSustain::Tracks));
+        assert_eq!(listed.sustain_tracks, vec![2, 0], "顺序在这里没有含义，去排序那一层验");
+        assert_eq!(
+            listed.sustain_density,
+            Some(nbs_control::ImportSustainDensity::EveryTick)
+        );
+
+        let err = op_for(
+            "inspect_midi",
+            &json!({"path":"a.mid","enhanced":{"enabled":true,"sustain":"hold"}}),
+        )
+        .expect_err("乱写得被拒");
+        for name in ["off", "all", "tracks"] {
+            assert!(err.message().contains(name), "报错没点名 {name}：{}", err.message());
+        }
+    }
+
+
     /// 转换必须和工具面给的 `Op` 一字不差，否则命令行和 MCP 会走出两条路。
     #[test]
     fn params_land_on_the_same_op_as_the_tool_face() {
@@ -472,8 +521,45 @@ mod tests {
                 layer_from: None,
                 layer_to: None,
                 ticks_per_bar: None,
-                bars: None
+                bars: None,
+                limit: None,
+                max_bytes: None,
+                view: None,
             }
+        );
+        // 预算与形状三档也得走同一条转换：命令行给 `view` 和工具面给 `view` 不能读出两种东西。
+        assert_eq!(
+            op_for(
+                "get_notes",
+                &json!({"limit": 5, "max_bytes": 8192, "view": "columns"})
+            )
+            .unwrap(),
+            Op::GetNotes {
+                tick_from: None,
+                tick_to: None,
+                layer_from: None,
+                layer_to: None,
+                ticks_per_bar: None,
+                bars: None,
+                limit: Some(5),
+                max_bytes: Some(8_192),
+                view: Some(NoteView::Columns),
+            }
+        );
+        assert!(
+            matches!(
+                op_for("get_notes", &json!({"view": "runs"})).unwrap(),
+                Op::GetNotes {
+                    view: Some(NoteView::Runs),
+                    ..
+                }
+            ),
+            "段视图这个名字要认"
+        );
+        // 认不出的形状名不能当成「没给」：静默回落到 cells 就是让调用方读一份没要的东西。
+        assert!(
+            op_for("get_notes", &json!({"view": "grid"})).is_err(),
+            "view 的取值是闭集，拼错要当场拒"
         );
         // 小节写法走的是数组，`--call` 的 JSON 和工具面入参必须落回同一个 Op。
         assert_eq!(
@@ -484,12 +570,30 @@ mod tests {
                 layer_from: None,
                 layer_to: None,
                 ticks_per_bar: Some(12),
-                bars: Some([0, 3])
+                bars: Some([0, 3]),
+                limit: None,
+                max_bytes: None,
+                view: None,
             }
         );
         assert_eq!(
             op_for("seek", &json!({"tick":4.5})).unwrap(),
             Op::Playback(Playback::Seek { tick: 4.5 })
+        );
+        // 层窗口同理：命令行给的两个数字要落在同一条 Op 上，空参数 = 省略两头。
+        assert_eq!(
+            op_for("get_layers", &json!({"layer_from":34,"layer_to":37})).unwrap(),
+            Op::GetLayers {
+                layer_from: Some(34),
+                layer_to: Some(37),
+            }
+        );
+        assert_eq!(
+            op_for("get_layers", &json!({})).unwrap(),
+            Op::GetLayers {
+                layer_from: None,
+                layer_to: None,
+            }
         );
         assert_eq!(
             op_for("undo", &json!({"steps":3})).unwrap(),

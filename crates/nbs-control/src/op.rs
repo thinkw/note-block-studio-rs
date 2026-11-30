@@ -63,6 +63,86 @@ pub enum Scope {
     },
 }
 
+/// 从一堆格子里挑出「就是这批」的条件。每一格省略 = 这一条不设限，全部成立才算命中（与，不是或）。
+///
+/// 它只回答「这一格是不是你要摘的那批」——不改任何值、不做取模。命中集合是从范围内
+/// **已有音符**的格子里挑出来的，所以空格子永远不算命中，`matched=0` 说的就是「这一段没有你要的东西」。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NoteFilter {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "只算这个音色的格子；本工程没这个音色会直接拒，不会当成「没命中」")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<u8>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "键号下界（含），省略 = 不设限")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_from: Option<u8>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "键号上界（含），省略 = 不设限")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_to: Option<u8>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "力度下界（含），省略 = 不设限")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub velocity_min: Option<u8>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "力度上界（含），省略 = 不设限。摘掉太轻的音符就填这一格")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub velocity_max: Option<u8>,
+    /// 这一条 `key_from` / `key_to` 表达不了：那是「低于下界**或**高于上界」，两个方向。
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "true = 只算 MC 两个八度（33..=57）之外的音符")
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_mc_range: Option<bool>,
+}
+
+impl NoteFilter {
+    /// 一个条件都没设 = 范围内全要。
+    pub fn is_unrestricted(&self) -> bool {
+        self.instrument.is_none()
+            && self.key_from.is_none()
+            && self.key_to.is_none()
+            && self.velocity_min.is_none()
+            && self.velocity_max.is_none()
+            && self.outside_mc_range.is_none()
+    }
+
+    /// 这一格算不算命中。MC 那两个八度的边界由调用方给：那是导出侧的口径，
+    /// 协议里不该写死一个数，否则哪天改了键域这边就悄悄错了。
+    pub fn matches(&self, instrument: u8, key: u8, velocity: u8, mc_key: (u8, u8)) -> bool {
+        if self.instrument.is_some_and(|want| want != instrument) {
+            return false;
+        }
+        if self.key_from.is_some_and(|low| key < low) || self.key_to.is_some_and(|high| key > high) {
+            return false;
+        }
+        if self.velocity_min.is_some_and(|low| velocity < low)
+            || self.velocity_max.is_some_and(|high| velocity > high)
+        {
+            return false;
+        }
+        // 「超出 MC 音域」是低于下界**或**高于上界，两个方向，单段区间那种写法表达不了。
+        if self.outside_mc_range == Some(true) && key >= mc_key.0 && key <= mc_key.1 {
+            return false;
+        }
+        true
+    }
+}
+
 /// 选区操作的目标。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "target", rename_all = "snake_case")]
@@ -227,6 +307,21 @@ pub enum ExportFormat {
     Png,
 }
 
+/// `GetNotes` 返回什么形状。三档互斥，所以是一个枚举而不是两个 bool——
+/// 「列式的段摘要」这种没人能解释的组合不该被允许写出来。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum NoteView {
+    /// 逐格：每格一个对象，字段名重复八遍。默认。
+    #[default]
+    Cells,
+    /// 列式：八条等长数组，同一段数据比 `cells` 省一大半字节。
+    Columns,
+    /// 延音段摘要：同层、同音色、同键、tick 连续的一串格子合成一段。
+    Runs,
+}
+
 /// 一次外部调用。所有变体都带显式参数，没有「按当前状态猜」的入口。
 ///
 /// 线格式定成 `{"op":{"kind":"set_notes", ...}}`：`kind` 当 tag、外面再套一层 `op`，
@@ -266,8 +361,26 @@ pub enum Op {
         /// 并且回执里带一份小节文字视图。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bars: Option<[u32; 2]>,
+        /// 一次最多回多少条（`cells` / `columns` 按格算，`runs` 按段算）。
+        /// 省略 = 1000 条；超过 20000 按 20000 走，回执会说。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        /// 字节预算：按每格（每段）的估算字节折算成条数，和 `limit` 谁小听谁的。
+        /// 省略 = 128 KiB；超过 1 MiB 按 1 MiB 走，回执会说。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+        /// 返回形状：`cells`（默认）/ `columns`（列式，省字节）/ `runs`（延音段摘要）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<NoteView>,
     },
-    GetLayers,
+    /// 图层清单。`layer_from` / `layer_to` 是**层号闭区间**，省略 = 全部层。
+    /// 层多的时候给个窗口：整张表要按层数算字节，86 层就是十来 KB。
+    GetLayers {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer_from: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer_to: Option<u32>,
+    },
     GetSelection,
     GetInstruments,
     GetDiagnostics,
@@ -296,7 +409,16 @@ pub enum Op {
         expect_rev: Option<u64>,
     },
     RemoveCells {
+        /// 逐格摘除：这一支的行为和老版本一致（空格子不算改动、锁定层挡下）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cells: Vec<(u32, u32)>,
+        /// 按范围摘除。和 `cells` 二选一：两份说法同时给等于没说清到底删哪批。
+        /// 这里只认 `all` / `rect`——浮动选区里的音符已经离开网格了，摘它不是删格子。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<Scope>,
+        /// 只在给了 `scope` 时有意义：从范围内已有音符里再挑一刀。省略 = 范围内全删。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<NoteFilter>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,9 +426,16 @@ pub enum Op {
     },
     BatchField {
         field: BatchField,
-        /// "set" = 直接赋值，"add" = 在现值上加（越界由服务端夹取并回报）。
+        /// "set" = 直接赋值，"add" = 在现值上加（越界由服务端夹取并回报），
+        /// "run" = 按段内第几格取 `values` 那一档：一次调用铺完整条渐强／渐弱线。
+        /// 段的定义和 `get_notes` 的 `view=runs` 同源——同层、同乐器、同音高、tick 连续。
         mode: String,
-        value: i32,
+        /// `set` / `add` 用它；`run` 时这一格必须省下来（两份数同时给等于没说清听哪份）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<i32>,
+        /// `run` 用它：第 i 格取 `values[i]`，段比表长就沿用最后一档（回执会说几句）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        values: Option<Vec<i32>>,
         scope: Scope,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
@@ -493,6 +622,9 @@ pub enum Op {
 impl Op {
     /// 只读操作：不改歌曲、不改播放、不碰磁盘，可以在任何状态下放行。
     /// 服务端用它决定「弹窗挡路时是否照样回答」。
+    ///
+    /// 断线之后要不要替调用方重发一次问的是另一件事，见 [`Self::is_resend_safe`]——
+    /// 那一条比这条宽（`seek` / `stop` 幂等但不算只读），别把两者合成一个。
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,
@@ -500,7 +632,7 @@ impl Op {
                 | Op::ListActions
                 | Op::GetSnapshot
                 | Op::GetNotes { .. }
-                | Op::GetLayers
+                | Op::GetLayers { .. }
                 | Op::GetSelection
                 | Op::GetInstruments
                 | Op::GetDiagnostics
@@ -511,6 +643,24 @@ impl Op {
                 // 读文件、算导入，但既不改工程也不落盘，所以弹窗挡在中间时照样该回答。
                 | Op::InspectMidi { .. }
         )
+    }
+
+    /// 传输层断掉之后，桥接**能不能自己重发一次**这一问。
+    ///
+    /// 判据只有一个：第一次可能已经落进主线程收件箱并生效了，再来一次会不会多出后果。
+    /// 只读的那些当然不会；此外两条幂等的走带动作也放进来，因为「放着不动一段时间之后
+    /// 连 seek 都要人手工补一次」正是这轮要修的毛病，而它们改不出任何看不见的事：
+    ///
+    /// - `seek`：落的是绝对位置，重发就是再定位到同一个 tick；
+    /// - `stop`：已经停着再停一次什么都不动。
+    ///
+    /// `play` 不在名单里，虽然它也「只是改走带」：重发会把人正听着的播放从头冲一遍，
+    /// 或让本该停住的这一段又响起来——**响过几次这件事回执里看不见，只有耳朵知道**。
+    /// `pause` / `set_loop` 同理留在名单外：桥接这一侧不知道服务端此刻的走带状态，
+    /// 要不要重来一次该由调用方判断。
+    pub fn is_resend_safe(&self) -> bool {
+        self.is_read_only()
+            || matches!(self, Op::Playback(Playback::Seek { .. } | Playback::Stop))
     }
 
     /// 可在后台标签上执行的文档级操作；历史与撤销仍走 Document 自己的事务。

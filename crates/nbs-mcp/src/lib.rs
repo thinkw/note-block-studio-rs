@@ -31,10 +31,10 @@ use serde::Serialize;
 pub use connect::{connect, parse_args, ArgsSource, CallRequest, Command, Endpoint, USAGE};
 use nbs_control::{ControlClient, Op, Outcome, Playback};
 pub use params::{
-    BatchFieldArgs, CellRef, ClearSong, Export, GetNotes, ImportMidi, InspectMidi, JobId, LayerAdd,
-    LayerIndex, LayerMove, LayerUpdate, OpenPath, RemoveCells, RevOnly, RunAction, SavePath, Seek,
-    Select, SetLoop, SetMetaArgs, SetNotes, Steps, TranscribeAudio, TranscribePrepareEnv,
-    TranscribePrepareModel, Transpose,
+    BatchFieldArgs, CellRef, ClearSong, Export, GetLayers, GetNotes, ImportMidi, InspectMidi,
+    JobId, LayerAdd, LayerIndex, LayerMove, LayerUpdate, OpenPath, RemoveCells, RevOnly, RunAction,
+    SavePath, Seek, Select, SetLoop, SetMetaArgs, SetNotes, Steps, TranscribeAudio,
+    TranscribePrepareEnv, TranscribePrepareModel, Transpose,
 };
 
 /// 一条工具回执。两个失败层各自点名自己的范围。
@@ -126,7 +126,10 @@ fn link_guard(link: &Arc<Mutex<Link>>) -> std::sync::MutexGuard<'_, Link> {
 
 /// 传输层彻底失败之后怎么说、怎么收尾：把连接重建一次（但不重发），
 /// 让下一问站在一条新连接上，同时把「现在到底连不连得上」如实报出来。
-fn lost_link(endpoint: &Endpoint, link: &Arc<Mutex<Link>>, reason: &str, read_only: bool) -> String {
+///
+/// `resend` 是这一问**本来允不允许重发**（不是「重发过没有」）：允许的那一类走到这里
+/// 说明已经试过两次都不通，不允许的那一类要说清没替人重放、以及怎么自己确认落没落。
+fn lost_link(endpoint: &Endpoint, link: &Arc<Mutex<Link>>, reason: &str, resend: bool) -> String {
     let now = match connect(endpoint) {
         Ok(fresh) => {
             let mut guard = link_guard(link);
@@ -136,15 +139,62 @@ fn lost_link(endpoint: &Endpoint, link: &Arc<Mutex<Link>>, reason: &str, read_on
         }
         Err(e) => format!("现在重新连也连不上：{e}"),
     };
-    if read_only {
-        format!("{reason}；读操作已经自动重发过一次，还是不通。{now}")
+    if resend {
+        format!("{reason}；这一问属于「重发不会多出副作用」那一类，已经自动重发过一次，还是不通。{now}")
     } else {
         format!(
             "{reason}；这条连接已丢掉并重新连上，但**没有**替你重发这一问\
-             （写操作不自动重发：请求可能已经落进主线程收件箱，重发就是改两遍）。\
-             先 get_snapshot 对一眼 rev 和变更量，再决定要不要重放。{now}"
+             （改数据、起播放、落盘的操作不自动重发：第一次可能已经落进主线程收件箱，\
+             重发就是做两遍）。落没落别看猜——先 `get_history` 读 `undo_label`：\
+             这一笔真生效的话它就是撤销列表第一条的 label（`set_notes` 那批给的 label，\
+             没给则是默认那句），紧接着的 `rev` 也该比上一次回执大；\
+             落盘的那一类直接看产物文件在不在。两个都对不上才是「没落下来」，那时重放才安全。\
+             {now}"
         )
     }
+}
+
+/// `server_info` 的「这到底是哪个编辑器」那一格。
+///
+/// 两个来源各说一半：发现文件说**桥接以为**编辑器是哪条端口、哪个进程，`ping` 回包说
+/// **谁真的答了**这一问。同机开好几个窗口、或发现文件是上一个实例留下的时候，
+/// 只有把两个并排放才看得出连错了人——之前有人拿 `song_session` 当身份，
+/// 而另存成别的文件之后它不变，于是把一次成功的调用读成「连错窗口了」。
+///
+/// 令牌（token）不在这一格里：它是本地访问控制的全部依据，不该出现在任何回执里。
+fn instance_view(ep: &Endpoint, editor_pid: Option<u32>) -> serde_json::Value {
+    // 直连是「我知道端口和令牌」那一档，没有发现文件可翻，不能说成「文件里没写」。
+    let found = if ep.direct.is_some() {
+        None
+    } else {
+        nbs_control::Discovery::read_from(&ep.config_dir).ok()
+    };
+    let direct = ep.direct.as_ref().map(|(port, _)| *port);
+    let (source, port, discovery_pid, started_unix, app) = match (&found, direct) {
+        (Some(d), _) => (
+            "discovery",
+            Some(u32::from(d.port)),
+            Some(d.pid),
+            Some(d.started_unix),
+            Some(d.app.clone()),
+        ),
+        (None, Some(port)) => ("direct", Some(u32::from(port)), None, None, None),
+        (None, None) => ("none", None, None, None, None),
+    };
+    // 两个都有值才谈得上对不对得上；缺一个回 null，那是「没法判」，不是「对不上」。
+    let same = match (editor_pid, discovery_pid) {
+        (Some(asked), Some(file)) => Some(asked == file),
+        _ => None,
+    };
+    serde_json::json!({
+        "source": source,
+        "port": port,
+        "editor_pid": editor_pid,
+        "discovery_pid": discovery_pid,
+        "same": same,
+        "started_unix": started_unix,
+        "app": app,
+    })
 }
 
 /// 投递一次请求。
@@ -153,8 +203,8 @@ fn lost_link(endpoint: &Endpoint, link: &Arc<Mutex<Link>>, reason: &str, read_on
 /// 这里丢的是句柄本身）：晚到的回执照对不到「还能继续用」——
 /// 下一问若在这条连接上读，先读到的是上一问那张过期回执，看着像答对了其实答的是旧事。
 ///
-/// `resend` 决定要不要在重连之后**自动重发一次**，调用方按 `Op::is_read_only()` 给：
-/// 读操作重发没有副作用；写操作绝不重发。
+/// `resend` 决定要不要在重连之后**自动重发一次**，调用方按 `Op::is_resend_safe()` 给：
+/// 只读外加幂等的走带动作（`seek` / `stop`）重发没有副作用；写操作和起播绝不重发。
 ///
 /// 返回的第二个值是「这一答是重发之后拿到的」，用来在回执里补一句说明。
 fn dispatch_link(
@@ -164,7 +214,6 @@ fn dispatch_link(
     tab: Option<nbs_control::TabRef>,
     resend: bool,
 ) -> Result<(Outcome, bool), String> {
-    let read_only = op.is_read_only();
     let mut resent = false;
     loop {
         let mut client = {
@@ -185,7 +234,7 @@ fn dispatch_link(
                 return Ok((outcome, resent));
             }
             Err(err) if resent || !resend => {
-                return Err(lost_link(endpoint, link, &err.to_string(), read_only))
+                return Err(lost_link(endpoint, link, &err.to_string(), resend))
             }
             Err(_) => resent = true,
         }
@@ -343,7 +392,8 @@ impl Bridge {
         let endpoint = self.endpoint.clone();
         let link = Arc::clone(&self.link);
         let channel = self.channel();
-        let resend = op.is_read_only();
+        // 断线重发名单：只读 + 幂等的走带动作（seek / stop），见 `Op::is_resend_safe`。
+        let resend = op.is_resend_safe();
         let joined = tokio::task::spawn_blocking(move || {
             dispatch_link(&endpoint, &link, op, tab, resend)
         })
@@ -372,7 +422,7 @@ impl Bridge {
     /// 编辑器现在接不接得住：当场敲一次 `ping`。顺带把这条连接走通一遍——
     /// 空闲被编辑器关掉的话，这一次就会重连上，问出来的答案也是重连之后的。
     /// `Err` 里是「为什么接不住」，那句话直接给调用方看。
-    async fn server_probe(&self) -> Result<String, String> {
+    async fn server_probe(&self) -> Result<(String, Option<u32>), (String, Option<u32>)> {
         let endpoint = self.endpoint.clone();
         let link = Arc::clone(&self.link);
         let channel = self.channel();
@@ -381,19 +431,31 @@ impl Bridge {
         })
         .await
         {
-            Ok(Ok((outcome, _))) if outcome.ok => Ok(format!(
-                "通：{channel}，协议 v{} 对得上",
-                nbs_control::PROTOCOL_VERSION
+            Ok(Ok((outcome, _))) if outcome.ok => {
+                let pid = match &outcome.data {
+                    Some(nbs_control::Data::Pong { pid, .. }) => (*pid != 0).then_some(*pid),
+                    _ => None,
+                };
+                Ok((
+                    format!(
+                        "通：{channel}，协议 v{} 对得上",
+                        nbs_control::PROTOCOL_VERSION
+                    ),
+                    pid,
+                ))
+            }
+            Ok(Ok((outcome, _))) => Err((
+                format!(
+                    "{channel} 连上了，但把探活这一问拒了：{}",
+                    outcome
+                        .error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "没有说明原因".to_string())
+                ),
+                None,
             )),
-            Ok(Ok((outcome, _))) => Err(format!(
-                "{channel} 连上了，但把探活这一问拒了：{}",
-                outcome
-                    .error
-                    .map(|e| e.message)
-                    .unwrap_or_else(|| "没有说明原因".to_string())
-            )),
-            Ok(Err(reason)) => Err(format!("编辑器没连上：{reason}")),
-            Err(_) => Err("桥接内部：探活的任务被取消了".to_string()),
+            Ok(Err(reason)) => Err((format!("编辑器没连上：{reason}"), None)),
+            Err(_) => Err(("桥接内部：探活的任务被取消了".to_string(), None)),
         }
     }
 
@@ -406,7 +468,7 @@ impl Bridge {
     /// 也该是 2（没连上）而不是 0（成功）。
     pub async fn bridge_info(&self) -> Reply {
         let channel = self.channel();
-        let face = |ok: bool, editor: &str, parked_write: Option<bool>| {
+        let face = |ok: bool, editor: &str, parked_write: Option<bool>, instance| {
             serde_json::json!({
                 "ok": ok,
                 "channel": channel,
@@ -414,18 +476,29 @@ impl Bridge {
                 "protocol": nbs_control::PROTOCOL_VERSION,
                 "parked_write": parked_write,
                 "editor": editor,
+                "instance": instance,
             })
         };
         let probe = self.server_probe().await;
         let parked_write = link_guard(&self.link).parked_write;
         match probe {
-            Ok(status) => Reply {
-                outcome: Some(face(true, &status, parked_write)),
+            Ok((status, editor_pid)) => Reply {
+                outcome: Some(face(
+                    true,
+                    &status,
+                    parked_write,
+                    instance_view(&self.endpoint, editor_pid),
+                )),
                 transport: None,
                 channel: Some(channel.clone()),
             },
-            Err(reason) => Reply {
-                outcome: Some(face(false, &reason, parked_write)),
+            Err((reason, editor_pid)) => Reply {
+                outcome: Some(face(
+                    false,
+                    &reason,
+                    parked_write,
+                    instance_view(&self.endpoint, editor_pid),
+                )),
                 transport: Some(reason),
                 channel: Some(channel),
             },
@@ -470,11 +543,15 @@ impl Bridge {
         self.call_tab(Op::GetSnapshot, a.tab).await
     }
 
-    /// 读一段范围内的音符格子。返回上限由服务端定，`truncated=true` 说明只给了一部分，
-    /// 需要缩小 `tick_from..=tick_to` 再读。
+    /// 读一段范围内的音符格子。一次回多少由 `limit`（默认 1000）和 `max_bytes`（默认 128 KiB）
+    /// 里更小的那个定，`truncated=true` 说明只回了一部分，`total` 是范围里的真实条数——
+    /// 想少读点就缩小 `tick_from..=tick_to`，别把部分结果当整首。
+    /// `view` 换形状：`cells`（默认，逐格）/ `columns`（八条等长数组，同样数据省三成字节，
+    /// 整段读谱用它）/ `runs`（同层同音色同键的连续格子合成一段，读延音省地方，
+    /// 代价是段内中间的力度分档看不见）。
     /// 想按小节读 melody：给 `bars:[起,止]`（两头都含，一次最多 256 节），tick 区间由小节号算，
     /// 回执的 `data.bar_overview` 每节一行 `tick:音名(音色)`——键号要心算才会唱，而错的那半音
-    /// 只有耳朵能发现，所以这份文字视图由状态栏同一张表生成。
+    /// 只有耳朵能发现，所以这份文字视图由状态栏同一张表生成（只长在 `view=cells` 上）。
     #[tool]
     async fn get_notes(&self, Parameters(a): Parameters<GetNotes>) -> Result<Json<Reply>, CallToolResult> {
         let tab = a.tab;
@@ -482,12 +559,15 @@ impl Bridge {
     }
 
     /// 图层清单：层号、名字、音量、左右声道、锁定 / solo 状态。
+    /// 层多时给 `layer_from / layer_to`（闭区间）：整张表按层数算字节，八十来层就是十来 KB。
+    /// 回的是哪一段会写在 message 里，省略两头才是全表。
     #[tool]
     async fn get_layers(
         &self,
-        Parameters(a): Parameters<crate::params::TabOnly>,
+        Parameters(a): Parameters<crate::params::GetLayers>,
     ) -> Result<Json<Reply>, CallToolResult> {
-        self.call_tab(Op::GetLayers, a.tab).await
+        let tab = a.tab;
+        self.call_tab(a.into(), tab).await
     }
 
     /// 当前选区：是否浮动选区、包围盒、音符数。写之前想知道「selection 是哪儿」就看它。
@@ -561,7 +641,12 @@ impl Bridge {
         self.call_tab(a.into(), tab).await
     }
 
-    /// 按坐标摘掉若干格子。空格子不算改动，所以 `cells_changed` 可能小于你给的条数。
+    /// 摘音符，两种说法二选一：逐格点名 `cells`，或给 `scope`（`all` / `rect`）再配一条可选的
+    /// `filter`（`instrument` / `key_from` / `key_to` / `velocity_min` / `velocity_max` /
+    /// `outside_mc_range`，条件之间是「与」）按范围删。
+    /// 空格子不算改动；锁定层上的音符是**跳过**不是删掉，回执把命中 / 摘掉 / 跳过三个数分开报。
+    /// 一格都没命中时不动 `rev`、不进撤销表。`scope=selection` 不认：浮动选区里的音符已经离开网格了，
+    /// 要放回去用 `place_selection`。
     #[tool]
     async fn remove_cells(&self, Parameters(a): Parameters<RemoveCells>) -> Result<Json<Reply>, CallToolResult> {
         let tab = a.tab;
@@ -570,6 +655,10 @@ impl Bridge {
 
     /// 批量改某个字段（音色 / 音高 / 音量 / 声道 / 音分）。
     /// `mode="add"` 在现值上加，越界由服务端夹取并在回执里说明夹了多少，不会静默丢弃。
+    /// `mode="run"` 换一张档位表 `values`：按「段内第几格」取值，一次调用铺完整条渐强／渐弱线。
+    /// 段的切法和 `get_notes` 的 `view=runs` 同源（同层、同乐器、同音高、tick 连续），所以先问一遍
+    /// runs 再照那个形状写，两头对得上；比表长的段沿用最后一档，回执会说几句。
+    /// `run` 只认 `scope=all / rect`，且 `value` 与 `values` 二选一——两份数同时给等于没说清听哪份。
     #[tool]
     async fn batch_field(&self, Parameters(a): Parameters<BatchFieldArgs>) -> Result<Json<Reply>, CallToolResult> {
         let tab = a.tab;
@@ -615,6 +704,7 @@ impl Bridge {
     }
 
     /// 改图层属性：名字、音量、声道、锁定状态（normal / locked / solo）。省略的字段不动。
+    /// 回执的 `data.layer` 只有被改的这一层（`kind:"layer"`），要整张表再叫 `get_layers`。
     #[tool]
     async fn layer_update(&self, Parameters(a): Parameters<LayerUpdate>) -> Result<Json<Reply>, CallToolResult> {
         let tab = a.tab;
@@ -731,7 +821,10 @@ impl Bridge {
     /// `remember=true` 会写回用户的 GM 表和偏好，所以默认不动它，且只有传统路径会写回。
     /// 回执 `data` 是完整的导入核对单（`MidiPlan`），`applied` / `applied_enhanced`
     /// 回显这次**真正生效**的每一个字段——先 `inspect_midi` 预演、再拿同一份选项导，
-    /// 两边逐字段比得动。
+    /// 两边逐字段比得动。延音那一族：`sustain` 收 `"off"` / `"all"` / `"tracks"`
+    /// （老写法 `true` / `false` 仍认，等于 `all` / `off`），`tracks` 要配
+    /// `sustain_tracks`（轨号见 `inspect_midi` 回执的 `sustain_candidates`），
+    /// `sustain_density` 选重敲排多密。写了不生效的组合（如 `tracks` 配空白名单）当场拒。
     #[tool]
     async fn import_midi(&self, Parameters(a): Parameters<ImportMidi>) -> Result<Json<Reply>, CallToolResult> {
         self.call(a.into()).await
@@ -741,6 +834,8 @@ impl Bridge {
     /// 工程一点不动（`rev` 也不变）。回执和 `import_midi` 同一个形状，用来先看清
     /// 「通道 3 是不是被我标成静音了」「层数会不会超」再动手。
     /// 这一步在主线程算，大文件会给几十毫秒到几百毫秒的等待。
+    /// 回执里的 `tracks[].index` 就是延音白名单要的轨号，`sustain_candidates` 是界面那一页
+    /// 按时值筛出的候选（判据同源）——白名单可以填不在候选里的轨，只是那轨大概敲不出第二下。
     #[tool]
     async fn inspect_midi(&self, Parameters(a): Parameters<InspectMidi>) -> Result<Json<Reply>, CallToolResult> {
         self.call(a.into()).await
@@ -831,6 +926,11 @@ impl Bridge {
     /// 这条 MCP 通道连的是哪个编辑器、用什么参数连上的，以及**现在**编辑器接不接得住。
     /// 会当场敲一次 `ping`：「桥接活着」和「编辑器接得住」是两个状态，只报前者会出现
     /// 面板 ready、一调就错。接不住时这条的 `transport` 有值。
+    ///
+    /// `instance` 那格回答「刚才答话的是哪个进程」：`editor_pid` 是编辑器自报的，
+    /// `discovery_pid` / `port` / `started_unix` 是发现文件里的，`same` 是两者对不对得上
+    /// （直连或旧编辑器没回 pid 时是 null = 没法判）。**认文件用 `get_snapshot` 的 `path`，
+    /// 认进程用这里的 pid**；`song_session` 只在整首替换时推进，另存不改它，别拿来当身份。
     #[tool]
     async fn server_info(&self) -> Result<Json<Reply>, CallToolResult> {
         to_result(self.bridge_info().await)
@@ -858,7 +958,7 @@ impl ServerHandler for Bridge {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nbs_control::{ExportFormat, Scope};
+    use nbs_control::{ExportFormat, NoteFilter, Scope};
 
     #[test]
     fn tool_names_are_unique_and_every_tool_says_something() {
@@ -1085,7 +1185,10 @@ mod tests {
         let request = nbs_control::bus::Request {
             id: 5,
             tab: Some(tab),
-            op: Op::GetLayers,
+            op: Op::GetLayers {
+                layer_from: None,
+                layer_to: None,
+            },
         };
         let frame = serde_json::to_string(&request).unwrap();
         assert!(frame.contains(r#""tab":{"id":88}"#), "{frame}");
@@ -1135,6 +1238,8 @@ mod tests {
         let removed = roundtrip(Op::from(RemoveCells {
             tab: None,
             cells: vec![CellRef { tick: 4, layer: 1 }],
+            scope: None,
+            filter: None,
             label: None,
             expect_rev: None,
         }));
@@ -1145,6 +1250,40 @@ mod tests {
         assert!(
             !removed.contains("label"),
             "省略的字段不该占字节：{removed}"
+        );
+        assert!(
+            !removed.contains("scope") && !removed.contains("filter"),
+            "逐格那一支不该带上新字段的空壳：{removed}"
+        );
+        // 范围那一支：scope 是内部打标签的枚举，形状必须和 batch_field / transpose 用的一致，
+        // filter 是嵌套对象——两条都要在线上看得见，否则服务端只会收到「cells 为空」。
+        let by_range = roundtrip(Op::from(RemoveCells {
+            tab: None,
+            cells: vec![],
+            scope: Some(Scope::Rect {
+                tick_from: 0,
+                layer_from: 0,
+                tick_to: 31,
+                layer_to: 3,
+            }),
+            filter: Some(NoteFilter {
+                velocity_max: Some(20),
+                ..Default::default()
+            }),
+            label: None,
+            expect_rev: None,
+        }));
+        assert!(
+            by_range.contains(r#""scope":{"scope":"rect""#) && by_range.contains(r#""tick_to":31"#),
+            "范围要按 rect 上线：{by_range}"
+        );
+        assert!(
+            by_range.contains(r#""filter":{"velocity_max":20}"#),
+            "条件要带字段名上线，光一个数说不清是哪一条：{by_range}"
+        );
+        assert!(
+            !by_range.contains(r#""cells""#),
+            "空 cells 不该占字节，否则老服务端会以为要点名格子：{by_range}"
         );
         check(
             Op::from(SavePath {
@@ -1207,6 +1346,9 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    /// 假编辑器自报的进程号：`server_info` 的 `instance.editor_pid` 要能指着它对账。
+    const FAKE_EDITOR_PID: u32 = 4242;
 
     /// `AnswerOnce`：答完第一问就把连接关掉（空闲被服务端关掉之后的样子）。
     /// `QuitAfterHello`：握手成功但一句不答就关（下一问写出去再没人接）。
@@ -1272,8 +1414,20 @@ mod tests {
                             };
                         let Some(req) = asked else { return };
                         rq.fetch_add(1, Ordering::SeqCst);
+                        // 只有探活那一问回 Pong：`server_info` 的 `instance.editor_pid` 就来自这里，
+                        // 别的工具不需要形状，回 Empty 让它们专心验传输。
+                        let data = match req.op {
+                            nbs_control::Op::Ping => nbs_control::Data::Pong {
+                                app_version: "0.0.0-test".to_string(),
+                                protocol: nbs_control::PROTOCOL_VERSION,
+                                rev: 7,
+                                song_session: 2,
+                                pid: FAKE_EDITOR_PID,
+                            },
+                            _ => nbs_control::Data::Empty,
+                        };
                         let outcome = nbs_control::Outcome::ok(
-                            nbs_control::Data::Empty,
+                            data,
                             nbs_control::ChangeReport {
                                 rev: 7,
                                 ..Default::default()
@@ -1344,7 +1498,8 @@ mod tests {
     #[tokio::test]
     async fn a_dead_link_never_resends_a_write() {
         // 写操作不重发：请求可能已经落进主线程收件箱，重发就是改两遍。
-        // 但它照样要重连一条备着，失败文案也得指路「先对一眼 rev 再决定重放」。
+        // 但它照样要重连一条备着，失败文案也得指路「先看清这一笔落没落」——
+        // 「先对一眼 rev」那句太空：rev 变大可能是别人改的，撤销列表第一条才是这一笔的凭据。
         let fake = FakeEditor::start(&[Fate::QuitAfterHello, Fate::AnswerOnce]);
         let bridge = fake.live();
         let reply = bridge
@@ -1356,8 +1511,8 @@ mod tests {
         let text = reply.transport.expect("撞上断线的写操作必须报 transport");
         assert!(text.contains("没有"), "文案要说清没重发：{text}");
         assert!(
-            text.contains("get_snapshot"),
-            "文案要指路先对一眼 rev：{text}"
+            text.contains("get_history") && text.contains("undo_label"),
+            "文案要指名拿撤销列表第一条当凭据，而不是让人猜：{text}"
         );
         assert_eq!(reply.outcome, None, "没送到就不该编造一份编辑器回执");
         assert_eq!(
@@ -1368,6 +1523,51 @@ mod tests {
         settled("重连好的第二条连接在册", || {
             fake.connections.load(Ordering::SeqCst) >= 2
         });
+    }
+
+    #[tokio::test]
+    async fn seek_and_stop_are_replayed_but_play_is_not() {
+        // 空闲断线之后「定位一下」「停下来」不该要人手工补一次——这两条幂等，重发不出副作用。
+        // 但 play 不在名单里：重发会把人正听着的播放从头冲一遍，响过几次回执里看不见。
+        let fake = FakeEditor::start(&[Fate::AnswerOnce]);
+        let bridge = fake.live();
+        assert!(
+            bridge.exec(Op::GetSnapshot).await.succeeded(),
+            "先把连接用到「已经答过一问、下一问会撞上死连接」这一步"
+        );
+
+        for (op, what) in [
+            (Op::Playback(Playback::Seek { tick: 8.0 }), "seek"),
+            (Op::Playback(Playback::Stop), "stop"),
+        ] {
+            let out = bridge.exec(op).await;
+            assert!(
+                out.succeeded(),
+                "{what} 该在断线后自动重发一次，实际 transport = {:?}",
+                out.transport
+            );
+        }
+        assert_eq!(
+            fake.requests.load(Ordering::SeqCst),
+            3,
+            "第一问 + seek 重发 + stop 重发：每条连接只答一问，所以每次都各问了一次"
+        );
+
+        // 同一套连接状态换成 play：写出去没人接，桥接不许替人重放，只能报 transport。
+        let play = bridge.exec(Op::Playback(Playback::Play)).await;
+        let text = play
+            .transport
+            .clone()
+            .expect("play 撞上死连接必须报没送到");
+        assert!(
+            !play.succeeded() && text.contains("没有"),
+            "play 不能进重发名单：{text}"
+        );
+        assert_eq!(
+            fake.requests.load(Ordering::SeqCst),
+            3,
+            "play 那一问被重发了出去：请求数该停在 3"
+        );
     }
 
     #[tokio::test]
@@ -1430,5 +1630,86 @@ mod tests {
             "探活失败的退出码要和「没连上」同一档，实际正文：{:?}",
             info.outcome
         );
+    }
+
+    /// 「连错窗口」这件事只有把两个来源并排放才看得见：发现文件说桥接以为是谁，
+    /// `ping` 回包说谁真的答了。`song_session` 顶不上这个位置——另存成别的文件它也不动。
+    #[tokio::test]
+    async fn server_info_names_the_process_that_answered() {
+        let fake = FakeEditor::start(&[Fate::AnswerOnce]);
+        let live = Bridge::detached(fake.endpoint.clone());
+        let info = live.bridge_info().await;
+        let face = info.outcome.as_ref().expect("有正文").clone();
+        let instance = &face["instance"];
+        assert_eq!(
+            instance["editor_pid"], FAKE_EDITOR_PID,
+            "编辑器自报的 pid 要原样进回执，实际：{instance}"
+        );
+        assert_eq!(
+            instance["source"], "direct",
+            "这份夹具走的是 --port/--token，没发现文件可翻：{instance}"
+        );
+        assert_eq!(
+            instance["same"], serde_json::Value::Null,
+            "只有一个来源时判不了对不对得上，得回 null 而不是 false：{instance}"
+        );
+        assert_eq!(
+            instance["port"],
+            u32::from(fake.endpoint.direct.expect("夹具是直连").0),
+            "直连也要把实际敲的端口报出来：{instance}"
+        );
+        assert!(
+            serde_json::to_string(&instance)
+                .unwrap()
+                .find("token")
+                .is_none(),
+            "这一格里不能出现令牌"
+        );
+    }
+
+    /// 发现文件是上一个实例留下的、或同机开了好几个编辑器：这一格要把「对不上」摆出来，
+    /// 否则调用方只能拿 `rev` 归零、`dirty` 为假这类正常现象去猜自己连错了人。
+    #[tokio::test]
+    async fn server_info_spots_a_stale_discovery_file() {
+        let fake = FakeEditor::start(&[Fate::AnswerOnce]);
+        let (port, _) = fake.endpoint.direct.expect("夹具给的是端口和令牌");
+        let dir = std::env::temp_dir().join(format!("nbs-mcp-instance-{port}"));
+        let write = |pid: u32| {
+            nbs_control::Discovery {
+                protocol: nbs_control::PROTOCOL_VERSION,
+                app: "nbs-fake 0.0.0-test".to_string(),
+                pid,
+                port,
+                token: "tok".to_string(),
+                started_unix: 1_700_000_000,
+            }
+            .write_to(&dir)
+            .expect("发现文件写不下去");
+        };
+
+        // 文件里写的就是答题那一个：same = true。
+        write(FAKE_EDITOR_PID);
+        let ep = Endpoint {
+            config_dir: dir.clone(),
+            direct: None,
+            client_name: "test".to_string(),
+        };
+        let info = Bridge::detached(ep.clone()).bridge_info().await;
+        let instance = info.outcome.as_ref().expect("有正文")["instance"].clone();
+        assert_eq!(instance["source"], "discovery", "实际：{instance}");
+        assert_eq!(instance["discovery_pid"], FAKE_EDITOR_PID, "实际：{instance}");
+        assert_eq!(instance["same"], true, "两个来源该说同一件事：{instance}");
+
+        // 文件被另一个实例改写过（或者端口被别的过程占了）：same = false，且两边的数都摆出来。
+        write(FAKE_EDITOR_PID + 1);
+        let info = Bridge::detached(ep).bridge_info().await;
+        let instance = info.outcome.as_ref().expect("有正文")["instance"].clone();
+        assert_eq!(
+            instance["same"], false,
+            "自报 {} 对不上文件 {}：{instance}",
+            instance["editor_pid"], instance["discovery_pid"]
+        );
+        assert_eq!(instance["editor_pid"], FAKE_EDITOR_PID, "实际：{instance}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

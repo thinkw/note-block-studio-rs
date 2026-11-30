@@ -23,6 +23,7 @@ use std::io::Write;
 use flate2::{write::GzEncoder, Compression};
 
 use crate::schematic::Nbt;
+use crate::sponge::{put_entity_tag, BlockEntity, SpongeSchematic};
 
 /// 目标 MC 世代：一次决定 `Version`、`DataVersion` 和物品 NBT 的形状。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -126,7 +127,7 @@ pub struct Chest {
     pub boxes: Vec<Vec<Item>>,
 }
 
-/// 一个子区域：固定包围盒 + palette + 逐格下标 + 箱子。
+/// 一个子区域：固定包围盒 + palette + 逐格下标 + 箱子 + 其它方块实体。
 #[derive(Clone, Debug)]
 pub struct Region {
     pub name: String,
@@ -136,6 +137,7 @@ pub struct Region {
     index: HashMap<String, u16>,
     cells: Vec<u16>,
     chests: Vec<Chest>,
+    entities: Vec<BlockEntity>,
 }
 
 impl Region {
@@ -152,6 +154,7 @@ impl Region {
             index,
             cells: vec![0; volume],
             chests: Vec::new(),
+            entities: Vec::new(),
         }
     }
 
@@ -211,6 +214,62 @@ impl Region {
         &self.chests
     }
 
+    /// 挂一格方块实体（命令方块一类）。坐标是区域局部坐标，越界直接报错，不静默丢。
+    pub fn entity(&mut self, e: BlockEntity) -> Result<(), String> {
+        if !self.inside(e.pos.x, e.pos.y, e.pos.z) {
+            return Err(crate::maestro::msg(
+                format!(
+                    "Internal error: block entity ({}, {}, {}) falls outside the {} × {} × {} region.",
+                    e.pos.x, e.pos.y, e.pos.z, self.size[0], self.size[1], self.size[2]
+                ),
+                format!(
+                    "内部错误：方块实体 ({}, {}, {}) 落在 {} × {} × {} 区域之外。",
+                    e.pos.x, e.pos.y, e.pos.z, self.size[0], self.size[1], self.size[2]
+                ),
+            ));
+        }
+        self.entities.push(e);
+        Ok(())
+    }
+
+    /// 除箱子外的方块实体，按放入顺序。
+    pub fn entities(&self) -> &[BlockEntity] {
+        &self.entities
+    }
+
+    /// 把一张 Sponge v3 网格整个搬进投影区域：palette 顺序照搬，方块实体跟着走。
+    ///
+    /// 两边的线性下标公式是同一个（`x + sizeX * (z + sizeZ * y)`），所以逐格下标可以直接复制。
+    /// 区域原点取 (0, 0, 0)，实体坐标与 [`Self::put`] 一样是局部坐标。
+    pub fn from_sponge(name: impl Into<String>, sch: &SpongeSchematic) -> Result<Self, String> {
+        let (width, height, length) = sch.size();
+        let mut out = Self::new(name, [0, 0, 0], [width, height, length]);
+        out.palette.clear();
+        out.index.clear();
+        for (i, key) in sch.palette().iter().enumerate() {
+            let state = parse_state(key);
+            if out.palette_put(&state) as usize != i {
+                return Err(crate::maestro::msg(
+                    format!("Internal error: sponge palette is not dense at entry {i}."),
+                    format!("内部错误：sponge palette 第 {i} 项不连续，转不成投影区域。"),
+                ));
+            }
+        }
+        for (i, &id) in sch.cells().iter().enumerate() {
+            let slot = out.cells.get_mut(i).ok_or_else(|| {
+                crate::maestro::msg(
+                    "Internal error: sponge and litematic grids disagree on volume.".to_string(),
+                    "内部错误：sponge 与投影网格的体积不一致。".to_string(),
+                )
+            })?;
+            *slot = id as u16;
+        }
+        for e in sch.entities() {
+            out.entity(e.clone())?;
+        }
+        Ok(out)
+    }
+
     /// palette 长度；空区域（只有空气）也要写得出。
     pub fn palette_len(&self) -> usize {
         self.palette.len()
@@ -229,10 +288,30 @@ impl Region {
     }
 }
 
+/// 把 Sponge 的状态串 `minecraft:name[k=v,...]` 拆成 [`State`]。
+/// 属性顺序原样保留：投影那侧靠顺序做逐字节对照，不该在这里重排。
+fn parse_state(key: &str) -> State {
+    let Some((name, rest)) = key.split_once('[') else {
+        return State::new(key);
+    };
+    let rest = rest.strip_suffix(']').unwrap_or(rest);
+    State {
+        name: name.to_string(),
+        props: rest
+            .split(',')
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    }
+}
+
 /// 一整份投影文件。
 #[derive(Clone, Debug)]
 pub struct Litematic {
     pub gen: Generation,
+    /// 覆盖 `MinecraftDataVersion`。`None` 时用 `gen` 自带的那个；
+    /// 从 sponge 网格转来的机器要跟着 sponge 的 `DataVersion`，两种格式才说同一套状态。
+    pub data_version: Option<i32>,
     pub name: String,
     pub author: String,
     pub description: String,
@@ -295,7 +374,7 @@ pub fn write(doc: &Litematic) -> Result<Vec<u8>, String> {
     n.compound("");
     n.int("Version", doc.gen.version());
     n.int("SubVersion", 1);
-    n.int("MinecraftDataVersion", doc.gen.data_version());
+    n.int("MinecraftDataVersion", doc.data_version.unwrap_or_else(|| doc.gen.data_version()));
 
     let (emin, emax) = doc.enclosing();
     n.compound("Metadata");
@@ -356,7 +435,11 @@ pub fn write(doc: &Litematic) -> Result<Vec<u8>, String> {
 
         n.long_array("BlockStates", &pack_states(&region.cells, region.bits()));
 
-        n.list("TileEntities", region.chests.len() as i32, 10);
+        n.list(
+            "TileEntities",
+            (region.chests.len() + region.entities.len()) as i32,
+            10,
+        );
         for chest in &region.chests {
             n.string("id", "minecraft:chest");
             n.int("x", chest.at[0]);
@@ -365,6 +448,17 @@ pub fn write(doc: &Litematic) -> Result<Vec<u8>, String> {
             n.list("Items", chest.boxes.len() as i32, 10);
             for (slot, box_items) in chest.boxes.iter().enumerate() {
                 write_shulker(&mut n, doc.gen, slot as u8, box_items);
+            }
+            n.end(); // TileEntity 元素
+        }
+        for e in &region.entities {
+            // 投影这边是原版形状直接摊平（`id`/`x`/`y`/`z` 加各自字段），不像 sponge 那样套一层 Data。
+            n.string("id", &e.id);
+            n.int("x", e.pos.x);
+            n.int("y", e.pos.y);
+            n.int("z", e.pos.z);
+            for (name, tag) in &e.tags {
+                put_entity_tag(&mut n, name, tag);
             }
             n.end(); // TileEntity 元素
         }
@@ -477,6 +571,7 @@ mod tests {
         empty.put(0, 0, 0, &State::new("minecraft:air"));
         Litematic {
             gen,
+            data_version: None,
             name: "sample".to_string(),
             author: "nbs-rs".to_string(),
             description: "two subregions, one double chest".to_string(),
@@ -738,6 +833,7 @@ mod tests {
     fn an_empty_document_is_refused() {
         let doc = Litematic {
             gen: Generation::Modern,
+            data_version: None,
             name: "x".to_string(),
             author: String::new(),
             description: String::new(),
@@ -755,5 +851,128 @@ mod tests {
             assert!(!gen.hint().is_empty());
         }
         assert_eq!(Generation::default(), Generation::Modern);
+    }
+
+    /// 20Hz 直轨的机器是 sponge 网格，投影这一档要能整张搬过来：palette、逐格下标、命令方块。
+    fn bridged(gen: Generation) -> (Litematic, crate::sponge::SpongeSchematic) {
+        let mut sch = SpongeSchematic::new(2, 3, 1).unwrap();
+        let at = crate::sponge::Pos::new(1, 0, 2);
+        sch.set(at, "minecraft:command_block[facing=south,conditional=false]")
+            .unwrap();
+        sch.set(crate::sponge::Pos::new(0, 0, 0), "minecraft:stone").unwrap();
+        sch.entity(BlockEntity::command(at, "/tp @p ~ ~3.7 ~-1 0 0"))
+            .unwrap();
+        let doc = Litematic {
+            gen,
+            data_version: Some(sch.data_version()),
+            name: "rail".to_string(),
+            author: String::new(),
+            description: String::new(),
+            regions: vec![Region::from_sponge("rail", &sch).unwrap()],
+            now_ms: 0,
+        };
+        (doc, sch)
+    }
+
+    #[test]
+    fn a_sponge_grid_keeps_its_states_and_cells_through_the_bridge() {
+        let (doc, sch) = bridged(Generation::Modern);
+        let root = parse(&inflate(&write(&doc).unwrap())).unwrap();
+        let ver = root.get("MinecraftDataVersion").and_then(Value::as_i32);
+        assert_eq!(ver, Some(sch.data_version()), "数据版本要跟 sponge 的 DataVersion 一致");
+        let reg = region(&root, "rail");
+        let (wx, wy, wz) = sch.size();
+        let dims: Vec<i32> = ["x", "y", "z"]
+            .iter()
+            .map(|k| reg.get("Size").unwrap().get(k).unwrap().as_i32().unwrap())
+            .collect();
+        assert_eq!(dims, vec![wx, wy, wz], "Size 的三轴别和 sponge 的宽/高/长对错");
+
+        let palette: Vec<String> = reg
+            .get("BlockStatePalette")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .1
+            .iter()
+            .map(|st| st.get("Name").unwrap().as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            palette,
+            vec!["minecraft:air", "minecraft:command_block", "minecraft:stone"],
+            "palette 顺序照 sponge，属性拆进 Properties"
+        );
+        let props = reg
+            .get("BlockStatePalette")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .1[1]
+            .get("Properties")
+            .unwrap()
+            .fields()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(props, "facing=south,conditional=false", "属性顺序得原样保留");
+
+        let longs = reg.get("BlockStates").unwrap().as_list().unwrap().1;
+        let longs: Vec<i64> = longs.iter().map(|v| v.as_i64().unwrap()).collect();
+        let got = unpack(&longs, 2, (wx * wy * wz) as usize);
+        assert_eq!(
+            got,
+            sch.cells().iter().map(|&id| id as u16).collect::<Vec<_>>(),
+            "两边的线性下标公式相同，逐格应当直接对齐"
+        );
+    }
+
+    #[test]
+    fn the_command_block_lands_in_tileentities_as_a_vanilla_record() {
+        let (doc, _sch) = bridged(Generation::Modern);
+        let root = parse(&inflate(&write(&doc).unwrap())).unwrap();
+        let tiles = region(&root, "rail").get("TileEntities").unwrap().as_list().unwrap();
+        assert_eq!((tiles.0, tiles.1.len()), (10, 1), "命令方块要进 TileEntities");
+        let te = &tiles.1[0];
+        assert_eq!(te.get("id").and_then(Value::as_str), Some("minecraft:command_block"));
+        for (k, want) in [("x", 1), ("y", 0), ("z", 2)] {
+            assert_eq!(te.get(k).and_then(Value::as_i32), Some(want), "{k} 是区域局部坐标");
+        }
+        assert_eq!(
+            te.get("Command").and_then(Value::as_str),
+            Some("/tp @p ~ ~3.7 ~-1 0 0")
+        );
+        assert_eq!(te.get("auto").and_then(Value::as_i8), Some(0));
+        assert_eq!(te.get("SuccessCount").and_then(Value::as_i32), Some(0));
+        assert_eq!(te.get("LastExecution").and_then(Value::as_i64), Some(0));
+        assert!(
+            te.get("components").and_then(Value::fields).is_some(),
+            "components 是空复合标签，不是列表"
+        );
+        assert!(te.get("LastOutput").is_none(), "运行痕迹不该写进导出");
+    }
+
+    #[test]
+    fn a_bridged_entity_outside_the_region_is_refused() {
+        let mut reg = Region::new("rail", [0, 0, 0], [2, 1, 2]);
+        let err = reg
+            .entity(BlockEntity::command(crate::sponge::Pos::new(7, 0, 0), "/say"))
+            .unwrap_err();
+        assert!(err.contains("(7, 0, 0)"), "错误里该点名越界坐标：{err}");
+        assert!(reg.entities().is_empty(), "越界的实体不该留下");
+    }
+
+    #[test]
+    fn state_strings_split_into_name_and_ordered_props() {
+        let plain = parse_state("minecraft:air");
+        assert_eq!(plain.name, "minecraft:air");
+        assert!(plain.props.is_empty());
+        let wire = parse_state("minecraft:redstone_wire[east=none,north=up,power=0,south=side,west=none]");
+        assert_eq!(wire.name, "minecraft:redstone_wire");
+        assert_eq!(
+            wire.props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+            vec!["east=none", "north=up", "power=0", "south=side", "west=none"]
+        );
     }
 }
