@@ -43,6 +43,9 @@ pub struct Job {
     pub height: u32,
     /// 启用哪些特效（id 见 `FxStack::ids()`）；不在名单里的一律先关掉。
     pub ids: Vec<String>,
+    /// 底部琴键栏在界面 `piano_scale` 之上再乘的倍率；`0` = 不画，整块高度给舞台。
+    /// 键盘和特效吃同一个数，所以这条一起挪两者。
+    pub piano_scale: f32,
     /// 按 id **局部覆盖**参数快照，只改点名的键，其余沿用首选项那份。
     pub params: Vec<(String, serde_json::Value)>,
     pub ffmpeg: Option<PathBuf>,
@@ -61,6 +64,7 @@ impl Default for Job {
             width: 1920,
             height: 1080,
             ids: vec!["synthesia".into(), "block_row".into(), "pan_slots".into()],
+            piano_scale: 1.0,
             params: Vec::new(),
             ffmpeg: None,
             qa: vec![30],
@@ -100,6 +104,7 @@ impl Job {
         self.width = options.width;
         self.height = options.height;
         self.ids = options.ids.clone();
+        self.piano_scale = options.piano_scale;
         let ffmpeg = options.ffmpeg.trim();
         if !ffmpeg.is_empty() {
             self.ffmpeg = Some(PathBuf::from(ffmpeg));
@@ -114,7 +119,7 @@ impl Job {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let usage = "用法: --export-fx-video <song.nbs> <输出目录> [--spec JSON] \
                      [--from S --to S --fps N] [--w PX --h PX] [--ids a,b] [--params JSON] \
-                     [--ffmpeg PATH] [--qa 30,900]";
+                     [--piano X] [--ffmpeg PATH] [--qa 30,900]";
         let mut job = Job::default();
         let mut positionals: Vec<String> = Vec::new();
         let mut index = 0;
@@ -154,6 +159,7 @@ impl Job {
                         .map_err(|e| format!("--params 不是 JSON 对象: {e}"))?;
                     job.params = map.into_iter().collect();
                 }
+                "--piano" => job.piano_scale = number(value)? as f32,
                 "--ffmpeg" => {
                     job.ffmpeg = (!value.is_empty()).then(|| PathBuf::from(value));
                 }
@@ -190,6 +196,12 @@ impl Job {
         }
         if self.ids.is_empty() {
             return Err("一条特效都没选，导出来是空的".into());
+        }
+        if !(0.0..=4.0).contains(&self.piano_scale) {
+            return Err(format!(
+                "琴键栏倍率只能是 0–4（0 = 不画），当前 {}",
+                self.piano_scale
+            ));
         }
         Ok(())
     }
@@ -451,7 +463,14 @@ impl eframe::App for Export {
             dt: (1.0 / self.job.fps) as f32,
             position: seconds * self.tps,
         }));
+        // 琴键是精灵图落笔：`Visuals.bank` 取的是 `state.icons.bank()`，而那份懒加载
+        // 平时由主窗每帧的 `icons.ensure` 灌。导出这条路没有主窗，不补这一下就没键盘，
+        // 只剩方块和胶囊（用户报「导出没带上钢琴」的真凶）。
+        self.state.icons.ensure(ctx);
         self.state.refresh_fx();
+        // 光灌还不算：`visuals` 是建窗那一刻的快照，那时精灵表还没就位，`bank` 仍是
+        // `None`。所以补完必须把这份快照重取一次，否则键盘照样画不出来。
+        self.window.sync_from_state(&self.state);
         self.window.paint(ctx, ViewportClass::Deferred);
         ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::new(frame)));
         self.pending.push_back(frame);
@@ -513,8 +532,14 @@ pub fn run(job: Job) -> eframe::Result<()> {
     }
     let active: Vec<String> = state.fx.lock().stack.active().to_vec();
     let tps = f64::from(state.doc.song.meta.tempo);
+    // 琴键栏那句要说清是「界面那条 ×倍率」还是「不画」：报出来的数得和画面量得上。
+    let keys = if job.piano_scale <= 0.0 {
+        "不画".to_string()
+    } else {
+        format!("界面那条 ×{}", trim_num(job.piano_scale as f64))
+    };
     println!(
-        "{tps} 列/秒，导出 {:.2}–{:.2} 秒共 {total} 帧（{}fps，{}×{}），启用特效 {active:?}",
+        "{tps} 列/秒，导出 {:.2}–{:.2} 秒共 {total} 帧（{}fps，{}×{}），启用特效 {active:?}，琴键栏 {keys}",
         job.from,
         job.to,
         trim_num(job.fps),
@@ -530,6 +555,7 @@ pub fn run(job: Job) -> eframe::Result<()> {
         }
     };
     let window = FxWindowShared::new(state.fx.clone(), state.audio.clock(), &state);
+    window.set_piano_scale(job.piano_scale);
     let (dec, enc) = gamma_tables();
     let app = Export {
         state,
@@ -561,6 +587,9 @@ pub fn run(job: Job) -> eframe::Result<()> {
         Box::new(move |cc| {
             app.state.theme.apply(&cc.egui_ctx);
             nbs_editor::fonts::install(&cc.egui_ctx);
+            // 主窗与浮窗共用那份 `Context`，羽化是在 `app.rs` 里关掉的；导出另起一扇，
+            // 不补这一下，每条边都会被羽化成渐变，和屏幕上看到的硬边对不上。
+            cc.egui_ctx.tessellation_options_mut(|o| o.feathering = false);
             Ok(Box::new(app))
         }),
     )
@@ -610,6 +639,24 @@ mod tests {
         assert_eq!((job.from, job.to, job.fps, job.width, job.height), (0.0, 10.0, 60.0, 1920, 1080));
         assert_eq!(job.ids, Job::default().ids, "不点名就出厂三条");
         assert!(job.ffmpeg.is_none());
+        assert_eq!(job.piano_scale, 1.0, "出厂就是窗口内播放那条高度");
+    }
+
+    /// 琴键栏倍率：`--piano 0` 才是不画；界面那条路走 `--spec`，字段名要和结构体一致。
+    #[test]
+    fn the_keyboard_band_scale_reaches_the_job() {
+        let off = Job::parse(&["s.nbs".into(), "o".into(), "--piano".into(), "0".into()]).unwrap();
+        assert_eq!(off.piano_scale, 0.0);
+        let tall =
+            Job::parse(&["s.nbs".into(), "o".into(), "--piano".into(), "1.75".into()]).unwrap();
+        assert_eq!(tall.piano_scale, 1.75);
+        let spec = nbs_io::FxVideoOptions {
+            piano_scale: 0.5,
+            ..Default::default()
+        };
+        let via = Job::parse(&["s.nbs".into(), "o".into(), "--spec".into(), spec.spec()]).unwrap();
+        assert_eq!(via.piano_scale, 0.5);
+        assert!(Job::parse(&["s.nbs".into(), "o".into(), "--piano".into(), "9".into()]).is_err());
     }
 
     #[test]

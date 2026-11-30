@@ -28,6 +28,10 @@ pub struct FxVideoOptions {
     pub height: u32,
     /// 启用的特效 id 名单（见 `FxStack::ids()`）。名单外的一律先关掉。
     pub ids: Vec<String>,
+    /// 底部琴键栏的倍率，**在界面那条之上**再乘一次：`1.0` 就是窗口内播放时的高度。
+    /// 带顶就是音符的落点，键盘和特效吃同一个数，所以拖动时两者一起挪，不是两个旋钮。
+    /// `0` = 不画琴键栏，那一条高度整个收回给舞台。
+    pub piano_scale: f32,
     /// ffmpeg 可执行文件路径；留空则只写 `frames.rgba` 裸流（界面会把兜底路径显示出来）。
     pub ffmpeg: String,
     /// 上次用的输出目录，随首选项记路；渲染端以命令行的位置参数为准。
@@ -53,6 +57,7 @@ impl Default for FxVideoOptions {
             width: 1920,
             height: 1080,
             ids: default_ids(),
+            piano_scale: 1.0,
             ffmpeg: String::new(),
             out_dir: String::new(),
         }
@@ -84,6 +89,13 @@ impl FxVideoOptions {
             return Err(tr(
                 &format!("Size too small: {}x{}.", self.width, self.height),
                 &format!("尺寸太小：{}×{}。", self.width, self.height),
+            )
+            .to_string());
+        }
+        if !(0.0..=4.0).contains(&self.piano_scale) {
+            return Err(tr(
+                "The keyboard scale must be 0-4 (0 draws no keyboard).",
+                "琴键栏倍率只能是 0–4（0 = 不画琴键栏，整块高度给舞台）。",
             )
             .to_string());
         }
@@ -152,6 +164,7 @@ mod tests {
         assert_eq!(o.ids, default_ids());
         assert_eq!((o.width, o.height, o.fps), (1920, 1080, 60.0));
         assert_eq!(o.frames(), 600);
+        assert_eq!(o.piano_scale, 1.0, "默认就是窗口内播放那条高度");
     }
 
     #[test]
@@ -185,6 +198,9 @@ mod tests {
         assert!(FxVideoOptions { ids: vec![], ..ok.clone() }.validate(0.0).is_err());
         assert!(FxVideoOptions { fps: 0.0, ..ok.clone() }.validate(0.0).is_err());
         assert!(FxVideoOptions { width: 8, ..ok.clone() }.validate(0.0).is_err());
+        assert!(FxVideoOptions { piano_scale: 9.0, ..ok.clone() }.validate(0.0).is_err());
+        assert!(FxVideoOptions { piano_scale: -0.1, ..ok.clone() }.validate(0.0).is_err());
+        assert!(FxVideoOptions { piano_scale: 0.0, ..ok.clone() }.validate(0.0).is_ok());
         assert!(FxVideoOptions { start: 10.0, end: 10.0, ..ok.clone() }.validate(0.0).is_err());
         assert!(FxVideoOptions { start: 300.0, end: 400.0, ..ok }.validate(207.3).is_err());
     }
@@ -196,11 +212,23 @@ mod tests {
             end: 2.5,
             fps: 24.0,
             ids: vec!["block_row".into()],
+            piano_scale: 0.45,
             ffmpeg: "x".into(),
             out_dir: "y".into(),
             ..Default::default()
         };
         let text = serde_json::to_string(&o).unwrap();
         assert_eq!(serde_json::from_str::<FxVideoOptions>(&text).unwrap(), o);
+        // 键名要钉住：拼错一个字母时 `#[serde(default)]` 会静默给回出厂的 1.0，
+        // 上面那句「和发出去一模一样」照样绿。
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["piano_scale"],
+            serde_json::json!(0.45)
+        );
+        // 老 settings.ini 里没这条 ⇒ 读回来是出厂的「照窗口那条」，不是 0。
+        assert_eq!(
+            serde_json::from_str::<FxVideoOptions>("{}").unwrap().piano_scale,
+            1.0
+        );
     }
 }

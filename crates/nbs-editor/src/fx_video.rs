@@ -360,7 +360,7 @@ pub fn poll(state: &mut EditorState, ctx: &egui::Context) {
     }
 }
 
-/// 窗口正文：起止秒、帧率、启用特效、ffmpeg 路径与输出目录，加进度和日志。
+/// 窗口正文：起止秒、帧率、启用特效、琴键栏倍率、ffmpeg 路径与输出目录，加进度和日志。
 /// 底部的「关闭」由 `windows.rs` 的 `footer` 收，和别的导出窗一个样。
 pub fn show(state: &mut EditorState, ui: &mut Ui) {
     ui.label(tr(
@@ -385,6 +385,9 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
     let mut whole = false;
     let mut to_end = false;
     let mut auto_ffmpeg = false;
+    // 界面那条琴键栏的高度（px，含黑键上探那 7px）：导出那扇的倍率是乘在它上面的，
+    // 所以「×1」就是「和窗口里播放时一样高」。这里先取出来，块里 `opts` 正可变借着 state。
+    let keys_base = state.prefs.piano_scale.max(0.1);
     {
         let opts = &mut state.fx_video_options;
         ui.horizontal(|ui| {
@@ -464,6 +467,34 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
                         .weak(),
                 );
             }
+        });
+        // 端口自加（用户：导出要带上钢琴，而且「钢琴和特效一起挪动，不要分开调」）：
+        // 一条倍率乘在界面 `piano_scale` 之上，琴键栏和特效吃同一个数 ——
+        // 带顶就是音符落点，所以拖动时键盘和落点必然一起走。`0` = 不画，那条高度还给舞台。
+        ui.horizontal(|ui| {
+            ui.label(tr("Keyboard", "琴键栏"));
+            ui.add(
+                egui::DragValue::new(&mut opts.piano_scale)
+                    .range(0.0..=4.0)
+                    .speed(0.01)
+                    .max_decimals(2)
+                    .suffix(" ×"),
+            );
+            if ui.button(tr("as in the window", "界面那条 ×1")).clicked() {
+                opts.piano_scale = 1.0;
+            }
+            if ui.button(tr("no keyboard", "不画")).clicked() {
+                opts.piano_scale = 0.0;
+            }
+            let px = crate::piano::PANEL_HEIGHT * keys_base * opts.piano_scale.max(0.0);
+            ui.label(
+                RichText::new(tr(
+                    &format!("≈ {px:.0} px, and the landing line moves with it"),
+                    &format!("≈ {px:.0} px（带上缘＝音符落点，两者一起挪）"),
+                ))
+                .small()
+                .weak(),
+            );
         });
         ui.horizontal(|ui| {
             ui.label(tr("ffmpeg", "ffmpeg 路径"));
