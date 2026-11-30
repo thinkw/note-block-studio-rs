@@ -67,6 +67,36 @@ struct TransportView {
     speed: f32,
 }
 
+/// 离线导出的一帧时钟：`now`/`dt` 是秒，`position` 是播放头列号。
+/// 特效动画读的是墙上时钟与 egui 时间，逐帧导出不钉死就会和帧号错位。
+#[derive(Clone, Copy, Default)]
+pub struct FrameClock {
+    pub now: f64,
+    pub dt: f32,
+    pub position: f64,
+}
+
+/// 设了导出时钟就完全照它走，没设才用实时那一套。
+fn resolve_clock(
+    forced: Option<FrameClock>,
+    live: TransportView,
+    live_now: f64,
+    live_dt: f32,
+) -> (TransportView, f64, f32) {
+    match forced {
+        Some(clock) => (
+            TransportView {
+                position: clock.position,
+                playing: true,
+                speed: 1.0,
+            },
+            clock.now,
+            clock.dt,
+        ),
+        None => (live, live_now, live_dt),
+    }
+}
+
 struct FallbackClock {
     snapshot: TransportSnapshot,
     last: Instant,
@@ -101,6 +131,7 @@ pub struct FxWindowShared {
     audio: Option<Shared>,
     visuals: Mutex<Visuals>,
     fallback: Mutex<FallbackClock>,
+    frame_clock: Mutex<Option<FrameClock>>,
     size: Mutex<Option<Vec2>>,
     close_requested: AtomicBool,
 }
@@ -117,6 +148,7 @@ impl FxWindowShared {
                 last: now,
                 last_root: now,
             }),
+            frame_clock: Mutex::new(None),
             size: Mutex::new(None),
             close_requested: AtomicBool::new(false),
         }
@@ -152,6 +184,11 @@ impl FxWindowShared {
             fallback.last = now;
             fallback.last_root = now;
         }
+    }
+
+    /// 钉死/放开导出时钟。逐帧导出时每帧设一次，交互使用保持 `None`。
+    pub fn set_frame_clock(&self, clock: Option<FrameClock>) {
+        *self.frame_clock.lock().unwrap_or_else(|e| e.into_inner()) = clock;
     }
 
     pub fn take_close_requested(&self) -> bool {
@@ -239,9 +276,13 @@ impl FxWindowShared {
             Vec2::new(area.width(), (area.height() - panel_height).max(1.0)),
         );
         let keyboard = KeyboardLayout::fit(panel, scale, 27);
-        let transport = self.transport(Instant::now());
-        let now = ctx.input(|i| i.time);
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let forced = *self.frame_clock.lock().unwrap_or_else(|e| e.into_inner());
+        let (transport, now, dt) = resolve_clock(
+            forced,
+            self.transport(Instant::now()),
+            ctx.input(|i| i.time),
+            ctx.input(|i| i.stable_dt).clamp(0.0, 0.1),
+        );
         let p = ctx.layer_painter(LayerId::background());
 
         let mut fx = self.fx.lock();
@@ -354,6 +395,33 @@ mod tests {
             loop_end: 0.0,
             stop_at: -1.0,
         }
+    }
+
+    #[test]
+    fn frame_clock_pins_everything_when_set() {
+        let live = TransportView {
+            position: 4.0,
+            playing: false,
+            speed: 2.0,
+        };
+        let (transport, now, dt) = resolve_clock(None, live, 9.0, 0.5);
+        assert_eq!(
+            (transport.position, transport.playing, now, dt),
+            (4.0, false, 9.0, 0.5),
+            "没钉时钟时照常透传实时值"
+        );
+
+        let forced = FrameClock {
+            now: 1.5,
+            dt: (1.0 / 60.0) as f32,
+            position: 34.5,
+        };
+        let (transport, now, dt) = resolve_clock(Some(forced), live, 9.0, 0.5);
+        assert_eq!(
+            (transport.position, transport.playing, transport.speed, now, dt),
+            (34.5, true, 1.0, 1.5, (1.0 / 60.0) as f32),
+            "钉了时钟就完全照帧号走"
+        );
     }
 
     #[test]

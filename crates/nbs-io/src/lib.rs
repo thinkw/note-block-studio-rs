@@ -9,12 +9,14 @@
 //! - [`datapack`]      Minecraft 数据包（mcfunction + 二分 tick 查找树）
 //! - [`disc_chest`]    唱片工坊那一档的编码唱片数据箱（`.litematic`，需已建好的机体才出声）
 //! - [`image_export`]  PNG 谱面导出
+//! - [`fx_video`]      特效视频导出（透明背景）的选项与子进程命令行约定
 //! - [`prefs`]         JSON 偏好、最近文件、原子保存、自动备份
 
 pub mod audio_export;
 pub mod datapack;
 pub mod disc_chest;
 pub mod fractal;
+pub mod fx_video;
 pub mod image_export;
 pub mod litematic;
 pub mod maestro;
@@ -49,6 +51,10 @@ pub use fractal::{
     FractalReport,
 };
 pub use image_export::{export_png, render_image, ImageOptions};
+pub use fx_video::{
+    default_ids as fx_video_default_ids, FxVideoOptions, FX_VIDEO_EXPORT_FLAG,
+    FX_VIDEO_OUTPUT_NAME, FX_VIDEO_PROGRESS_PREFIX, FX_VIDEO_RAW_NAME,
+};
 pub use maestro::{
     export as export_maestro, preview as preview_maestro, MaestroOptions, MaestroReport, TimingMode,
 };

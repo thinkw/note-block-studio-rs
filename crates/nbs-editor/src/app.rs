@@ -157,6 +157,8 @@ pub fn show(ctx: &Context, state: &mut EditorState) {
     // 原版 create 事件发起 HTTP 请求，Draw 事件里轮询结果更新欢迎窗的状态行。
     state.poll_update_check();
     crate::transcription::poll(state, ctx);
+    // 特效视频导出那扇：收子进程回来的帧计数与日志（跑着的时候自己排重绘）。
+    crate::fx_video::poll(state, ctx);
     for cmd in collect_shortcuts(state, ctx) {
         state.emit(cmd);
     }

@@ -2484,6 +2484,19 @@ machine that is already built; change the machine or its speed and these chests 
                     });
                     state.save_prefs();
                 }
+                // 端口自加：特效视频那扇的两个「浏览…」。选完回到那扇窗（同一时间只开一个窗口，
+                // 系统框是叠上去的），填的是窗口自己的选项，不动首选项里别的字段。
+                DialogAction::PickFxVideoFfmpeg => {
+                    state.fx_video_options.ffmpeg = path.to_string_lossy().into_owned();
+                    state.file_dialog = None;
+                    state.window = Some(WindowKind::FxVideoExport);
+                }
+                DialogAction::PickFxVideoOutDir => {
+                    // 目录选择器给的就是目录本身，和 PickControlDir 一样不取父目录。
+                    state.fx_video_options.out_dir = path.to_string_lossy().into_owned();
+                    state.file_dialog = None;
+                    state.window = Some(WindowKind::FxVideoExport);
+                }
                 DialogAction::ExportAudio => {
                     export_audio(state, &path);
                     state.window = None;

@@ -390,6 +390,15 @@ impl FxStack {
         }
     }
 
+    /// 某个特效当前的参数快照。探针要只改一两个键时先取这份再局部覆盖，
+    /// 别拿半份 JSON 直接灌 —— `set_params` 是整份替换，缺的键会掉回出厂默认。
+    pub fn params_of(&self, id: &str) -> Option<serde_json::Value> {
+        self.effects
+            .iter()
+            .find(|e| e.info().id == id)
+            .map(|e| e.params())
+    }
+
     /// 按 id 把一份参数快照灌进某个特效，和调参面板滑出来走的是同一条 `set_params`。
     /// 界面不调这个（面板自己可变借特效），它是给探针脚本用的：观感要对不同参数截图，
     /// 手点太慢。id 认不出来返回 false，特效字段不动。
@@ -938,6 +947,24 @@ mod tests {
             "点名的那个得吃到新值"
         );
         assert_eq!(stack.effects[1].params(), other, "只该动被点名的那一个");
+    }
+
+    /// `set_params` 是整份替换，漏写的键会掉回出厂默认；探针要只改一个键得先用
+    /// [`FxStack::params_of`] 取回现快照再局部覆盖。
+    #[test]
+    fn params_of_lets_a_probe_patch_a_single_key() {
+        let mut stack = FxStack::new();
+        stack.set_params("synthesia", &serde_json::json!({ "fall_seconds": 3.5, "blocks": true }));
+        let mut merged = stack.params_of("synthesia").expect("synthesia 必有参数快照");
+        merged
+            .as_object_mut()
+            .unwrap()
+            .insert("lanes".to_owned(), serde_json::json!(false));
+        stack.set_params("synthesia", &merged);
+        let after = stack.params_of("synthesia").unwrap();
+        assert_eq!(after["lanes"], serde_json::json!(false), "点名的键该吃到新值");
+        assert_eq!(after["blocks"], serde_json::json!(true), "没点名的键不该被换掉");
+        assert!(stack.params_of("nope").is_none(), "不存在的 id 取不到快照");
     }
 
     /// 接线用的接缝：`FxInput` 里那几个数得原样进 [`FxContext`]，底座只补自己的三份数据。

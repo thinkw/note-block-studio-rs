@@ -20,6 +20,8 @@ pub mod background;
 pub mod commands;
 pub mod control;
 pub mod fonts;
+/// 端口自加（用户要求「把这版导出做成界面」）：特效视频导出那扇 + 子进程跑器。
+pub mod fx_video;
 /// 播放特效底座与内置特效（`Surface::Overlay` 叠加 / `Surface::Stage` 独占中央面板）。
 pub mod fx;
 pub mod grid;
