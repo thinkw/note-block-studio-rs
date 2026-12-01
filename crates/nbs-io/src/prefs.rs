@@ -121,6 +121,11 @@ pub struct Preferences {
     /// 原版 `window_icon`（出厂 0，`control_create.gml:59`）：真 = 用老图标换掉程序自带的图标。
     pub window_icon: bool,
     pub sounds_dir: Option<String>,
+    /// 端口自加（用户要求）：手动指定的 ffmpeg 可执行文件，留空 = 按
+    /// [`crate::audio_export::find_ffmpeg`] 的顺序自动搜。
+    /// 全程序只这一条：音频转码、特效视频混流……凡是要 spawn ffmpeg 的都读它，
+    /// 不再各自找各自的（刷进进程槽见 [`Preferences::apply_ffmpeg_path`]）。
+    pub ffmpeg_path: Option<String>,
     /// 原版 `show_oldwarning`（出厂为 1）：打开旧版本存的文件时弹不弹警告。
     pub show_old_warning: bool,
     /// 原版 `songfolder`：打开 / 保存歌曲对话框的起始目录，`None` = 出厂的 `<用户配置目录>\songs\`。
@@ -358,6 +363,7 @@ impl Default for Preferences {
             // 原版 `control_create.gml:59`：window_icon = 0，即用程序自带的图标。
             window_icon: false,
             sounds_dir: None,
+            ffmpeg_path: None,
             // 原版 `control_create.gml:126`：show_oldwarning = 1。
             show_old_warning: true,
             song_folder: None,
@@ -521,6 +527,9 @@ impl Preferences {
         };
         // 手改过的宽度按最窄 / 最宽一档收回来，和拖动边界用的是同一条夹。
         p.clamp_layer_panel_width();
+        // 顺手把 ffmpeg 那条登记进 audio_export 的进程槽：读首选项 = 生效，
+        // 任何入口（界面、CLI、探针）都不必各自记得再刷一遍。
+        p.apply_ffmpeg_path();
         p
     }
 
@@ -560,6 +569,22 @@ impl Preferences {
 
     pub fn sounds_dir_path(&self) -> Option<PathBuf> {
         self.sounds_dir.as_ref().map(PathBuf::from).filter(|p| p.is_dir())
+    }
+
+    /// 首选项里那条 ffmpeg 路径，只在它**当下**是个文件时才认。
+    /// 失效的旧值不返回：界面要提示「填的路径不存在」的话，读 `ffmpeg_path` 原文自己判。
+    pub fn ffmpeg_path_buf(&self) -> Option<PathBuf> {
+        self.ffmpeg_path
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+    }
+
+    /// 把这条设置刷进 `audio_export` 的进程槽，让所有 ffmpeg 使用者共用一个答案。
+    /// [`Preferences::load`] 已经调过一次，所以任何入口（界面 / CLI / 探针）读到的都是它；
+    /// 首选项里改完还得再调一次，不然要等下次启动才生效。
+    pub fn apply_ffmpeg_path(&self) {
+        crate::audio_export::set_configured_ffmpeg(self.ffmpeg_path_buf());
     }
 
     /// 原版 `macros.gml:35`：`songs_directory = file_directory + "songs\\"`，而
@@ -1229,5 +1254,21 @@ mod tests {
             !p.hides_note_text(p.effective_scale(1.25)),
             "系统 125% 下拖到 50%：显示的是 50，不该收字"
         );
+    }
+
+    /// 首选项那条 ffmpeg 路径：只在它**当下**是个文件时才认（填完又删掉，或换机器后
+    /// 路径没了，都得让位给自动搜索，而不是回一句「找不到 ffmpeg」）。
+    #[test]
+    fn ffmpeg_path_only_counts_when_the_file_exists() {
+        let mut p = Preferences::default();
+        assert_eq!(p.ffmpeg_path, None, "出厂留空 = 自动搜索");
+        let dir = std::env::temp_dir();
+        let real = dir.join("nbs_prefs_ffmpeg.exe");
+        std::fs::write(&real, b"").unwrap();
+        p.ffmpeg_path = Some(real.to_string_lossy().into_owned());
+        assert_eq!(p.ffmpeg_path_buf().as_deref(), Some(real.as_path()));
+        p.ffmpeg_path = Some(dir.join("nbs_prefs_gone.exe").to_string_lossy().into_owned());
+        assert_eq!(p.ffmpeg_path_buf(), None, "文件不存在就不该认");
+        let _ = std::fs::remove_file(real);
     }
 }

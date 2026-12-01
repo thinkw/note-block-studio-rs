@@ -1686,6 +1686,97 @@ fn prefs_general(state: &mut EditorState, pg: &mut Page) {
     }
     folder_row(state, pg, PrefsFolder::Song, 230.0, 246.0);
     folder_row(state, pg, PrefsFolder::Pattern, 280.0, 296.0);
+
+    // 端口自加（用户要求）：原版没有「外部工具」这组 —— 原版把 ffmpeg.exe 直接塞在
+    // datafiles 里随程序走。我们要能让用户自己指定，且凡是用 ffmpeg 的地方都共用这一条。
+    pg.header(22.0, 344.0, 456.0, 110.0, tr("External tools", "外部工具"));
+    pg.text(
+        pg.row(40.0, 362.0),
+        tr("ffmpeg executable (empty = auto-search)", "ffmpeg 可执行文件（留空 = 自动搜索）"),
+        PREFS_FONT,
+        pg.ink(),
+    );
+    let mut buf = state.prefs.ffmpeg_path.clone().unwrap_or_default();
+    pg.textarea(
+        40.0,
+        380.0,
+        340.0,
+        20.0,
+        &mut buf,
+        tr("auto", "自动"),
+        "ffmpeg_path",
+    );
+    // 不跟着每次按键落盘：`Preferences::load()` 会把这条读回进程槽，逐键写文件等于
+    // 每敲一下改一次全局设置。和采样目录那行一样，按「应用」才生效。
+    if pg.button(388.0, 380.0, 76.0, tr("Apply", "应用"), false) {
+        state.emit(Command::SetFfmpegPath(buf.clone()));
+        state.emit(Command::SavePreferences);
+    }
+    if pg.button(40.0, 406.0, 76.0, tr("Browse", "浏览…"), false) {
+        state.emit(Command::OpenDialog(DialogAction::PickPrefsFfmpeg));
+    }
+    if pg.button(124.0, 406.0, 96.0, tr("Use default", "还原默认"), false) {
+        state.emit(Command::SetFfmpegPath(String::new()));
+        state.emit(Command::SavePreferences);
+    }
+    let status = ffmpeg_status_line(state);
+    // 填了但那个文件已经没了 = 「设了不生效」，必须在这一行说清楚，不能让人以为用的是它。
+    // 判「认不认得下来」用首选项自己的那条，别在这儿再抄一遍 `is_file()`。
+    let typed_but_gone = state.prefs.ffmpeg_path.is_some() && state.prefs.ffmpeg_path_buf().is_none();
+    let full = if typed_but_gone {
+        format!(
+            "{} {status}",
+            tr(
+                "The path above is not a file, so auto-search is in use:",
+                "上面那条不是有效文件，仍在自动搜索："
+            )
+        )
+    } else {
+        format!("{} {status}", tr("In effect:", "当前生效："))
+    };
+    pg.text(
+        pg.row(40.0, 434.0),
+        &pg.truncate(&full, 430.0),
+        PREFS_FONT,
+        if typed_but_gone {
+            // 和「自动保存」关掉时那一行同一个灰。
+            ggray(128)
+        } else {
+            pg.ink()
+        },
+    );
+    // 和「歌曲路径」那两行同一套路：截断了就在悬停提示里给全文。
+    pg.tip_area(40.0, 434.0, 430.0, 16.0, &full);
+}
+
+/// 那行 ffmpeg 状态，「导出音频」和「首选项 → 外部工具」共用一份缓存：探一次要 spawn
+/// 一个子进程（本机实测约 160 ms），每帧探就是把界面拖成幻灯片、黑框连闪。
+/// 重开窗口（`ShowWindow`）或改了路径（`SetFfmpegPath`）时清缓存，下一帧自然重探。
+fn ffmpeg_status_line(state: &mut EditorState) -> String {
+    use nbs_io::audio_export::FfmpegProbe as P;
+    state
+        .ffmpeg_line
+        .get_or_insert_with(|| match nbs_io::audio_export::probe_ffmpeg() {
+            P::Usable(path, banner) => format!("{} — {}", path.display(), banner),
+            // 指了个不是 ffmpeg 的东西：说清是「这个文件不行」，别让人再装一遍。
+            P::NotUsable(path) => tr(
+                &format!(
+                    "{} does not print an ffmpeg banner — that is not a usable ffmpeg",
+                    path.display()
+                ),
+                &format!(
+                    "{} 打不出 ffmpeg 横幅 — 那不是一个可用的 ffmpeg",
+                    path.display()
+                ),
+            )
+            .into(),
+            P::NotFound => tr(
+                "ffmpeg not found: set the path in Preferences, or put it in the program directory, datafiles\\ or PATH (NBS_FFMPEG)",
+                "未找到 ffmpeg：在首选项里指定路径，或把它放进程序目录、datafiles\\ 或 PATH（也可设 NBS_FFMPEG）",
+            )
+            .into(),
+        })
+        .clone()
 }
 
 /// 原版「歌曲」组里的那两行目录：
@@ -4413,6 +4504,11 @@ fn file_dialog(state: &mut EditorState, ui: &mut Ui, save: bool) {
                 "添加允许外部控制读写的目录",
             )
             .to_string(),
+            crate::state::DialogAction::PickPrefsFfmpeg => tr(
+                "Select the ffmpeg executable (shared by every ffmpeg-backed export)",
+                "选择 ffmpeg 可执行文件（所有用到 ffmpeg 的导出共用这一条）",
+            )
+            .to_string(),
             // 端口自加：特效视频那扇的两个「浏览…」。
             crate::state::DialogAction::PickFxVideoFfmpeg => tr(
                 "Select the ffmpeg executable",
@@ -5860,20 +5956,10 @@ fn audio_export_window(state: &mut EditorState, ui: &mut Ui) {
         .map(|f| f.needs_encoder())
         .unwrap_or(false);
     if needs_encoder {
-        // 原版随程序附带 ffmpeg.exe；本程序按 audio_export::find_ffmpeg 的顺序找，
-        // 这里显示真实结果，找不到就明说，避免「按了导出却没产物」。
-        // 结果留在 state 里复用：每帧探一次就是每帧 spawn 一次进程。
-        let line = state
-            .export_ffmpeg_line
-            .get_or_insert_with(|| match nbs_io::audio_export::ffmpeg_version() {
-                Some(v) => v,
-                None => tr(
-                    "ffmpeg not found: put it in the program directory, datafiles\\ or PATH, or set NBS_FFMPEG",
-                    "未找到 ffmpeg：把它放进程序目录、datafiles\\ 或 PATH，也可设 NBS_FFMPEG",
-                )
-                .into(),
-            })
-            .clone();
+        // 原版随程序附带 ffmpeg.exe；本程序按 audio_export::find_ffmpeg 的顺序找
+        // （首选项里点名的那条排第一），这里显示真实结果，找不到就明说，
+        // 避免「按了导出却没产物」。
+        let line = ffmpeg_status_line(state);
         ui.label(RichText::new(line).small().weak());
     }
     let info = if crate::lang() == 1 {

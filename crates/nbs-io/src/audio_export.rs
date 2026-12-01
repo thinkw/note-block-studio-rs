@@ -85,9 +85,40 @@ fn silent(cmd: Command) -> Command {
     cmd
 }
 
-/// 依次尝试：`NBS_FFMPEG` 环境变量、可执行文件同级与 `datafiles\`、当前目录、PATH。
-/// 与原版一致（原版靠 curdir 命中 `datafiles/ffmpeg.exe`，否则退回 PATH）。
+/// 首选项里用户点名的 ffmpeg 路径（全进程一份）。`None` = 没指定，走自动搜索。
+/// 写它的只有一处（[`crate::prefs::Preferences::apply_ffmpeg_path`]，读首选项时顺手刷一次），
+/// 之后每个要用 ffmpeg 的地方都经 [`find_ffmpeg`] 拿，不再各找各的。
+static CONFIGURED_FFMPEG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// 设定用户指定的 ffmpeg 路径；传 `None` 清回自动搜索。只锁一次赋值，中毒也照拿。
+pub fn set_configured_ffmpeg(path: Option<PathBuf>) {
+    let mut slot = CONFIGURED_FFMPEG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = path;
+}
+
+/// 当前登记的用户指定路径。可能是个已经被删掉的旧路径 —— [`find_ffmpeg`] 会跳过它，
+/// 所以界面要提示无效的话，读这一条再自己判 `is_file()`。
+pub fn configured_ffmpeg() -> Option<PathBuf> {
+    CONFIGURED_FFMPEG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 依次尝试：首选项里用户点名的路径、`NBS_FFMPEG` 环境变量、可执行文件同级与 `datafiles\`、
+/// 当前目录、PATH。用户填的那条排最前：他在界面上点名的东西，优先级高过一个环境变量。
+/// 都不中就返回 `None`（原版随程序附带 ffmpeg.exe，我们没有，必须让调用方报得出来）。
 pub fn find_ffmpeg() -> Option<PathBuf> {
+    resolve_ffmpeg(configured_ffmpeg().as_deref())
+}
+
+/// 搜索顺序的本体：把用户那条显式传进来，单测才不用为了改全局而互相干扰。
+fn resolve_ffmpeg(configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = configured.filter(|p| p.is_file()) {
+        return Some(p.to_path_buf());
+    }
     if let Ok(p) = std::env::var("NBS_FFMPEG") {
         let path = PathBuf::from(p);
         if path.is_file() {
@@ -231,12 +262,37 @@ pub fn encode_from_wav(wav: &Path, out: &Path, opts: &EncodeOptions) -> Result<(
     Ok(())
 }
 
-/// `ffmpeg -version` 的第一行，用于在设置窗口里显示真实可用的编码器。
-pub fn ffmpeg_version() -> Option<String> {
-    let ffmpeg = find_ffmpeg()?;
-    let out = silent(Command::new(&ffmpeg)).arg("-version").output().ok()?;
+/// 探一次的结果，三态分开说：「没找到」和「找到了但跑不通」要用户做的事不一样
+/// （前者是去装 / 去指路径，后者是指错了个不是 ffmpeg 的东西）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FfmpegProbe {
+    /// 一条候选都没命中。
+    NotFound,
+    /// 命中的这个跑 `-version` 打不出横幅。
+    NotUsable(PathBuf),
+    /// 可用，带 `ffmpeg -version` 的第一行横幅。
+    Usable(PathBuf, String),
+}
+
+/// 某个候选文件跑 `-version` 的第一行；不是 ffmpeg（跑不起来、或话全倒进 stderr）就是 `None`。
+fn ffmpeg_banner(candidate: &Path) -> Option<String> {
+    let out = silent(Command::new(candidate)).arg("-version").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    Some(format!("{} — {}", ffmpeg.display(), text.lines().next()?.trim()))
+    text.lines()
+        .next()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+}
+
+/// 按当前解析出来的 ffmpeg 探一次：界面用它把「设置到底生没生效」讲清楚。
+pub fn probe_ffmpeg() -> FfmpegProbe {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return FfmpegProbe::NotFound;
+    };
+    match ffmpeg_banner(&ffmpeg) {
+        Some(banner) => FfmpegProbe::Usable(ffmpeg, banner),
+        None => FfmpegProbe::NotUsable(ffmpeg),
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +306,60 @@ mod tests {
         assert_eq!(AudioFormat::parse("aif"), Some(AudioFormat::Aiff));
         assert_eq!(AudioFormat::parse("ogg"), None, "原版没有 OGG");
         assert_eq!(AudioFormat::parse(""), None);
+    }
+
+    /// 首选项里点名的那条必须第一个命中，否则「设了不生效」。
+    #[test]
+    fn configured_path_wins_the_search() {
+        let dir = std::env::temp_dir();
+        let named = dir.join("nbs_named_ffmpeg.exe");
+        std::fs::write(&named, b"").unwrap();
+        assert_eq!(
+            resolve_ffmpeg(Some(&named)).as_deref(),
+            Some(named.as_path()),
+            "用户点名的路径要赢过 NBS_FFMPEG 与 PATH"
+        );
+        // 填过之后文件被删掉：不能当成命中，也不能挡住后面的自动搜索。
+        let gone = dir.join("nbs_gone_ffmpeg.exe");
+        let _ = std::fs::remove_file(&gone);
+        assert_ne!(
+            resolve_ffmpeg(Some(&gone)).as_deref(),
+            Some(gone.as_path()),
+            "不存在的路径不该被返回"
+        );
+        let _ = std::fs::remove_file(named);
+    }
+
+    /// 进程槽读写：界面「还原默认」靠传 `None` 清空，之后 `find_ffmpeg` 回到自动搜索。
+    #[test]
+    fn configured_slot_round_trips() {
+        let saved = configured_ffmpeg();
+        let dir = std::env::temp_dir();
+        let fake = dir.join("nbs_slot_ffmpeg.exe");
+        std::fs::write(&fake, b"").unwrap();
+        set_configured_ffmpeg(Some(fake.clone()));
+        assert_eq!(configured_ffmpeg().as_deref(), Some(fake.as_path()));
+        assert_eq!(
+            find_ffmpeg().as_deref(),
+            Some(fake.as_path()),
+            "find_ffmpeg 必须读到槽里这一条"
+        );
+        set_configured_ffmpeg(None);
+        assert_eq!(configured_ffmpeg(), None, "清空后不该留残值");
+        set_configured_ffmpeg(saved);
+        let _ = std::fs::remove_file(fake);
+    }
+
+    /// 「找到了但跑不通」要和「没找到」分得开：填错成别的文件时，界面该说这个不行，
+    /// 而不是再让人去装一遍 ffmpeg。
+    #[test]
+    fn a_non_executable_candidate_is_not_usable() {
+        let dir = std::env::temp_dir();
+        let fake = dir.join("nbs_fake_banner.exe");
+        std::fs::write(&fake, b"not a binary").unwrap();
+        assert_eq!(ffmpeg_banner(&fake), None, "跑不起来的候选不该算可用");
+        assert_eq!(ffmpeg_banner(Path::new("")), None, "空路径也探不出东西");
+        let _ = std::fs::remove_file(fake);
     }
 
     #[test]

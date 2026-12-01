@@ -720,6 +720,10 @@ pub enum DialogAction {
     PickFxVideoFfmpeg,
     /// 特效视频导出那扇「浏览…」：挑输出目录（真目录选择器，同 `PickControlDir` 那一档）。
     PickFxVideoOutDir,
+    /// 首选项「外部工具」那行「浏览…」：挑 ffmpeg 可执行文件，回填 `prefs.ffmpeg_path`。
+    /// 单列一个动作而不是复用 `PickFxVideoFfmpeg`，理由和 `PickControlDir` 一样——
+    /// 那条改的是特效视频窗口自己的选项，落点和回去的窗口都不同。
+    PickPrefsFfmpeg,
 }
 
 impl DialogAction {
@@ -775,6 +779,8 @@ impl DialogAction {
             Self::PickMinecraftDir | Self::PickControlDir => "",
             // 端口自加：特效视频那扇的两个框——ffmpeg 不做扩展名过滤（跨平台），目录框本来就没过滤器。
             Self::PickFxVideoFfmpeg | Self::PickFxVideoOutDir => "",
+            // 同上：首选项里那条 ffmpeg 路径也不设过滤器，装哪儿的都有。
+            Self::PickPrefsFfmpeg => "",
         }
     }
 }
@@ -1101,6 +1107,11 @@ impl FileDialog {
             ),
             DialogAction::PickFxVideoOutDir => (
                 tr("Select a folder for the exported video", "选择视频输出目录"),
+                Vec::new(),
+            ),
+            // 端口自加：首选项「外部工具」那行，过滤器留空的理由同上。
+            DialogAction::PickPrefsFfmpeg => (
+                tr("Select the ffmpeg executable", "选择 ffmpeg 可执行文件"),
                 Vec::new(),
             ),
         };
@@ -1544,10 +1555,11 @@ pub struct EditorState {
     pub prefs_drag: f32,
     pub png_options: ImageOptions,
     pub export_status: Option<String>,
-    /// 「导出音频」窗口里那行 ffmpeg 状态，`None` = 本轮还没探。
+    /// 界面里那行 ffmpeg 状态（「导出音频」和「首选项 → 外部工具」共用），`None` = 还没探。
     /// 和 `output_list` 同一套路：探一次要 spawn `where`/`ffmpeg`（本机实测约 160 ms），
-    /// 放在每帧绘制里会把界面拖成幻灯片、黑框连闪。只在重新打开窗口时探。
-    pub export_ffmpeg_line: Option<String>,
+    /// 放在每帧绘制里会把界面拖成幻灯片、黑框连闪。只在重新打开窗口时探，
+    /// 以及首选项里改了路径之后重探。
+    pub ffmpeg_line: Option<String>,
     /// 原版 `startkey`：最左白键的白键序号（不是键号，键号还要加上左边的黑键数）。
     pub piano_start: u8,
     /// 原版 `keysshow`：上一帧画了几根白键，宽度变了要重新居中。
@@ -1918,7 +1930,7 @@ impl EditorState {
                 ..ImageOptions::default()
             },
             export_status: None,
-            export_ffmpeg_line: None,
+            ffmpeg_line: None,
             piano_start: 12,
             piano_keys_shown: 0,
             piano_scroll_delay: 0.0,

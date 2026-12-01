@@ -4204,6 +4204,27 @@ const ACTIONS: &[(&str, ActionSpec)] = &[
         },
     ),
     (
+        "set_ffmpeg_path",
+        ActionSpec {
+            description: "设 ffmpeg 可执行文件（首选项那条，转码与特效视频共用；path 传 null 或空串 = 回到自动搜索；落盘要再调 save_preferences）",
+            args: Some(r#"{"path":"C:\\ffmpeg\\bin\\ffmpeg.exe"}"#),
+            mutating: false,
+            danger: false,
+            build: |_state, args| {
+                Ok(Some(Command::SetFfmpegPath(match args {
+                    Some(Value::Null) | None => String::new(),
+                    Some(value) => match value.get("path") {
+                        Some(Value::String(p)) => p.clone(),
+                        Some(Value::Null) | None => String::new(),
+                        Some(_) => {
+                            return Err(bad("path 要是字符串或 null", "path must be a string or null"))
+                        }
+                    },
+                })))
+            },
+        },
+    ),
+    (
         "reload_samples",
         ActionSpec {
             description: "重新发现并加载采样目录",

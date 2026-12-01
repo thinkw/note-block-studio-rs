@@ -299,6 +299,9 @@ pub enum Command {
     ToggleExtendedVoices,
     ToggleMono,
     SetSoundsDir(String),
+    /// 端口自加（用户要求）：首选项里那条 ffmpeg 路径。留空 = 清回自动搜索。
+    /// 和 `SetSoundsDir` 一样只管内存里这份首选项，落盘由调用方补 `SavePreferences`。
+    SetFfmpegPath(String),
     ReloadSamples,
     SavePreferences,
     /// 端口自加（用户要求 #119）：首选项「帧率限制」旁边那颗垂直同步。
@@ -1190,8 +1193,9 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
                 state.schematic_tab = 0;
                 state.prefs_tab = 0;
                 state.mc_tab = 0;
-                // ffmpeg 那一行同理，但它是探一次 spawn 一个进程，只能留到重开窗口。
-                state.export_ffmpeg_line = None;
+                // ffmpeg 那一行同理，但它是探一次 spawn 一个进程，只能留到重开窗口
+                // 或改了首选项里那条路径（见 SetFfmpegPath）。
+                state.ffmpeg_line = None;
             }
             if matches!(kind, WindowKind::DatapackExport) && state.datapack_options.name.is_empty()
             {
@@ -2404,6 +2408,14 @@ machine that is already built; change the machine or its speed and these chests 
                     let p = PathBuf::from(&state.sound_import.mc_install_path);
                     p.is_dir().then_some(p)
                 }
+                // 端口自加：首选项那条 ffmpeg 路径，起始目录落在已填路径的旁边；
+                // 没填过就交给系统自己记（同特效视频那扇）。
+                DialogAction::PickPrefsFfmpeg => state
+                    .prefs
+                    .ffmpeg_path
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .and_then(|p| p.parent().filter(|d| d.is_dir()).map(|d| d.to_path_buf())),
                 _ => None,
             };
             let mut dialog = FileDialog::for_action(action, initial.as_ref(), start.as_deref());
@@ -2552,6 +2564,15 @@ machine that is already built; change the machine or its speed and these chests 
                         format!("{text} added to the external control allow-list")
                     });
                     state.save_prefs();
+                }
+                // 端口自加：首选项「外部工具」那行挑完 ffmpeg。走的是和手输同一个命令，
+                // 生效与缓存失效只有一份逻辑；这条属于首选项，选完直接落盘。
+                DialogAction::PickPrefsFfmpeg => {
+                    let text = path.to_string_lossy().into_owned();
+                    dispatch(state, Command::SetFfmpegPath(text), ctx);
+                    state.file_dialog = None;
+                    state.window = Some(WindowKind::Preferences);
+                    dispatch(state, Command::SavePreferences, ctx);
                 }
                 // 端口自加：特效视频那扇的两个「浏览…」。选完回到那扇窗（同一时间只开一个窗口，
                 // 系统框是叠上去的），填的是窗口自己的选项，不动首选项里别的字段。
@@ -3154,6 +3175,19 @@ machine that is already built; change the machine or its speed and these chests 
                 Some(dir)
             };
             dispatch(state, Command::ReloadSamples, ctx);
+        }
+        Command::SetFfmpegPath(path) => {
+            let text = path.trim();
+            state.prefs.ffmpeg_path = if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            };
+            // 当场生效：刷进 audio_export 的进程槽，之后每个 ffmpeg 使用者（音频转码、
+            // 特效视频混流）都跟着变。填了个不存在的文件，这里回落到自动搜索，
+            // 「不生效」由首选项那一行自己说清楚。
+            state.prefs.apply_ffmpeg_path();
+            state.ffmpeg_line = None;
         }
         Command::ReloadSamples => {
             let dir = state.prefs.sounds_dir_path();
@@ -4380,6 +4414,87 @@ mod tests {
         );
         assert_eq!(titles(&state), vec!["错误"]);
         assert_eq!(texts(&state), vec!["该路径不存在！"]);
+    }
+
+    /// 端口自加（用户要求）：首选项里那条 ffmpeg 路径 = 全程序唯一种子。改完要落字段、
+    /// 作废界面缓存的那行状态，并且只有「当下真的是个文件」才交得出去（进程槽本身
+    /// 那一段在 `nbs-io::audio_export` 的用例里验：并行用例随时可能重读首选项并刷槽，
+    /// 断全局的槽在这个测试二进制里是靠不住的）。
+    #[test]
+    fn ffmpeg_path_pref_wires_the_field_and_the_dialog() {
+        // 先 prefs 锁再 frame 锁：顺序反了会和并行用例互相等死（这把锁的规矩见 `isolate_prefs`）。
+        let _prefs = crate::isolate_prefs();
+        let _lock = crate::frame_lock();
+        let ctx = Context::default();
+        let dir = std::env::temp_dir();
+        let exe = dir.join("nbs_cmd_ffmpeg.exe");
+        let other = dir.join("nbs_cmd_ffmpeg2.exe");
+        std::fs::write(&exe, b"").unwrap();
+        std::fs::write(&other, b"").unwrap();
+        let mut state = state_with(Song::new());
+
+        state.ffmpeg_line = Some("上一轮的缓存".into());
+        dispatch(
+            &mut state,
+            Command::SetFfmpegPath(exe.to_string_lossy().into_owned()),
+            &ctx,
+        );
+        assert_eq!(state.prefs.ffmpeg_path.as_deref(), Some(exe.to_str().unwrap()));
+        assert_eq!(
+            state.prefs.ffmpeg_path_buf().as_deref(),
+            Some(exe.as_path()),
+            "存在的文件才该被认下来"
+        );
+        assert_eq!(state.ffmpeg_line, None, "路径变了要作废那行缓存");
+
+        // 「浏览…」的起始目录跟着已填的那条走，且是打开式（挑现成的可执行文件）。
+        dispatch(
+            &mut state,
+            Command::OpenDialog(DialogAction::PickPrefsFfmpeg),
+            &ctx,
+        );
+        let dlg = state.file_dialog.clone().unwrap();
+        assert_eq!(dlg.dir, dir, "起始目录落在已填路径旁边");
+        assert!(!dlg.save, "挑 ffmpeg 是打开框，不是保存框");
+
+        // 选完：写回首选项 + 关框 + 放回首选项窗口（同一时间只开一个窗口）。
+        state.file_dialog = Some(FileDialog::for_action(
+            DialogAction::PickPrefsFfmpeg,
+            Some(&other),
+            None,
+        ));
+        dispatch(&mut state, Command::DialogConfirm(other.clone()), &ctx);
+        assert_eq!(
+            state.prefs.ffmpeg_path.as_deref(),
+            Some(other.to_str().unwrap())
+        );
+        assert_eq!(state.window, Some(WindowKind::Preferences));
+        assert!(state.file_dialog.is_none(), "确认完要关掉选框");
+
+        // 文件后来没了：原文留着（界面要说清「你填的这条无效」），但认不下来，
+        // 于是 `apply_ffmpeg_path` 交出去的是 `None` —— 自动搜索接手。
+        std::fs::remove_file(&other).unwrap();
+        dispatch(
+            &mut state,
+            Command::SetFfmpegPath(other.to_string_lossy().into_owned()),
+            &ctx,
+        );
+        assert_eq!(
+            state.prefs.ffmpeg_path.as_deref(),
+            Some(other.to_str().unwrap()),
+            "原文要留着，界面才说得清「你填的这条无效」"
+        );
+        assert_eq!(
+            state.prefs.ffmpeg_path_buf(),
+            None,
+            "失效路径不该占住进程槽"
+        );
+
+        // 留空 = 清回自动搜索。
+        dispatch(&mut state, Command::SetFfmpegPath("  ".into()), &ctx);
+        assert_eq!(state.prefs.ffmpeg_path, None);
+        let _ = std::fs::remove_file(exe);
+        let _ = std::fs::remove_file(other);
     }
 
     /// 原版 `open_song_nbs.gml:12-13`：文件版本比本程序旧才警告，

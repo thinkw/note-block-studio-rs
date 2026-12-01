@@ -552,17 +552,17 @@ mod gui_export_tests {
         state.prefs.export_format = "MP3".into();
         state.window = Some(WindowKind::AudioExport);
         assert!(
-            state.export_ffmpeg_line.is_none(),
+            state.ffmpeg_line.is_none(),
             "窗口画之前不该探过"
         );
         frame(&mut state, &ctx);
         let line = state
-            .export_ffmpeg_line
+            .ffmpeg_line
             .clone()
             .expect("首帧要探一次并留下结果");
         frame(&mut state, &ctx);
         assert_eq!(
-            state.export_ffmpeg_line.as_deref(),
+            state.ffmpeg_line.as_deref(),
             Some(line.as_str()),
             "后续帧必须复用缓存，不能重探"
         );
@@ -573,7 +573,7 @@ mod gui_export_tests {
             crate::commands::Command::ShowWindow(WindowKind::AudioExport),
             &ctx,
         );
-        assert_eq!(state.export_ffmpeg_line, None, "重开窗口要清掉缓存");
+        assert_eq!(state.ffmpeg_line, None, "重开窗口要清掉缓存");
     }
 }
 
