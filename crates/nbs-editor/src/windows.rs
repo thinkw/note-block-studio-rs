@@ -5849,10 +5849,18 @@ fn audio_export_window(state: &mut EditorState, ui: &mut Ui) {
     if needs_encoder {
         // 原版随程序附带 ffmpeg.exe；本程序按 audio_export::find_ffmpeg 的顺序找，
         // 这里显示真实结果，找不到就明说，避免「按了导出却没产物」。
-        let line = match nbs_io::audio_export::ffmpeg_version() {
-            Some(v) => v,
-            None => tr("ffmpeg not found: put it in the program directory, datafiles\\ or PATH, or set NBS_FFMPEG", "未找到 ffmpeg：把它放进程序目录、datafiles\\ 或 PATH，也可设 NBS_FFMPEG").into(),
-        };
+        // 结果留在 state 里复用：每帧探一次就是每帧 spawn 一次进程。
+        let line = state
+            .export_ffmpeg_line
+            .get_or_insert_with(|| match nbs_io::audio_export::ffmpeg_version() {
+                Some(v) => v,
+                None => tr(
+                    "ffmpeg not found: put it in the program directory, datafiles\\ or PATH, or set NBS_FFMPEG",
+                    "未找到 ffmpeg：把它放进程序目录、datafiles\\ 或 PATH，也可设 NBS_FFMPEG",
+                )
+                .into(),
+            })
+            .clone();
         ui.label(RichText::new(line).small().weak());
     }
     let info = if crate::lang() == 1 {

@@ -1190,6 +1190,8 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
                 state.schematic_tab = 0;
                 state.prefs_tab = 0;
                 state.mc_tab = 0;
+                // ffmpeg 那一行同理，但它是探一次 spawn 一个进程，只能留到重开窗口。
+                state.export_ffmpeg_line = None;
             }
             if matches!(kind, WindowKind::DatapackExport) && state.datapack_options.name.is_empty()
             {

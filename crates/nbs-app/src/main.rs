@@ -749,7 +749,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             "nbs-rust CLI\n\
              --info <song.nbs>                          打印歌曲信息\n\
              --export-wav <song.nbs> <out.wav>         离线导出 PCM WAV\n\
-             --export-audio <song.nbs> <out.mp3|aiff|flac> [--rate N] [--channels N]  经 ffmpeg 转码导出\n\
+             --export-audio <song.nbs> <out.mp3|wav|aiff|flac> [--rate N] [--channels N]  非 WAV 才经 ffmpeg 转码\n\
              --export-midi <song.nbs> <out.mid>        导出 SMF MIDI\n\
              --export-png <song.nbs> <out.png>         导出 PNG 谱面\n\
              --export-schematic <song.nbs> <out.schematic>  导出原理图\n\
@@ -863,18 +863,25 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             if !nbs_io::audio_export::SAMPLE_RATES.contains(&opts.sample_rate) {
                 return Err(format!("采样率 {} 不在原版列表中", opts.sample_rate));
             }
-            let tmp = output.with_extension("nbs-tmp.wav");
+            // 和界面那条路一致：只有需要转码的格式才先写中间 WAV。WAV 直接落到
+            // 目标——否则下面删中间文件时把成品一起删了，报成功却没产物。
+            let tmp = format
+                .needs_encoder()
+                .then(|| output.with_extension("nbs-tmp.wav"));
+            let wav_path = tmp.as_deref().unwrap_or(output);
             let mut bank = nbs_audio::SoundBank::discover();
             bank.extend_for_song(&song);
-            let st = nbs_audio::export_wav(&song, &bank, &tmp, &opts)?;
-            let enc = nbs_io::audio_export::EncodeOptions {
-                format,
-                sample_rate: opts.sample_rate,
-                channels: opts.channels,
-            };
-            let res = nbs_io::audio_export::encode_from_wav(&tmp, output, &enc);
-            let _ = std::fs::remove_file(&tmp);
-            res.map_err(|e| e.to_string())?;
+            let st = nbs_audio::export_wav(&song, &bank, wav_path, &opts)?;
+            if let Some(tmp) = &tmp {
+                let enc = nbs_io::audio_export::EncodeOptions {
+                    format,
+                    sample_rate: opts.sample_rate,
+                    channels: opts.channels,
+                };
+                let res = nbs_io::audio_export::encode_from_wav(tmp, output, &enc);
+                let _ = std::fs::remove_file(tmp);
+                res.map_err(|e| e.to_string())?;
+            }
             println!(
                 "已导出 {} 音符 / {:.1}s → {}（{}，{} Hz，{} 声道）",
                 st.notes,

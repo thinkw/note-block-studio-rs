@@ -1511,6 +1511,10 @@ pub struct EditorState {
     pub prefs_drag: f32,
     pub png_options: ImageOptions,
     pub export_status: Option<String>,
+    /// 「导出音频」窗口里那行 ffmpeg 状态，`None` = 本轮还没探。
+    /// 和 `output_list` 同一套路：探一次要 spawn `where`/`ffmpeg`（本机实测约 160 ms），
+    /// 放在每帧绘制里会把界面拖成幻灯片、黑框连闪。只在重新打开窗口时探。
+    pub export_ffmpeg_line: Option<String>,
     /// 原版 `startkey`：最左白键的白键序号（不是键号，键号还要加上左边的黑键数）。
     pub piano_start: u8,
     /// 原版 `keysshow`：上一帧画了几根白键，宽度变了要重新居中。
@@ -1877,6 +1881,7 @@ impl EditorState {
                 ..ImageOptions::default()
             },
             export_status: None,
+            export_ffmpeg_line: None,
             piano_start: 12,
             piano_keys_shown: 0,
             piano_scroll_delay: 0.0,

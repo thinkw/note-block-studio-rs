@@ -70,6 +70,21 @@ impl AudioFormat {
     }
 }
 
+/// 静默启动子进程。本程序是 GUI 子系统进程，spawn 控制台程序（`where`/`ffmpeg`）
+/// 默认会新建一个控制台窗口并抢前台——连点几次就是黑框乱闪、鼠标点不进编辑器。
+#[cfg(windows)]
+fn silent(mut cmd: Command) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn silent(cmd: Command) -> Command {
+    cmd
+}
+
 /// 依次尝试：`NBS_FFMPEG` 环境变量、可执行文件同级与 `datafiles\`、当前目录、PATH。
 /// 与原版一致（原版靠 curdir 命中 `datafiles/ffmpeg.exe`，否则退回 PATH）。
 pub fn find_ffmpeg() -> Option<PathBuf> {
@@ -94,7 +109,7 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file()).or_else(|| {
         // PATH 查找：Windows 用 where，类 Unix 用 which。
         let probe = if cfg!(windows) { "where" } else { "which" };
-        let out = Command::new(probe).arg(exe_name).output().ok()?;
+        let out = silent(Command::new(probe)).arg(exe_name).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -176,7 +191,7 @@ pub fn encode_from_wav(wav: &Path, out: &Path, opts: &EncodeOptions) -> Result<(
         return Ok(());
     }
     let ffmpeg = find_ffmpeg().ok_or(EncodeError::EncoderNotFound)?;
-    let mut cmd = Command::new(&ffmpeg);
+    let mut cmd = silent(Command::new(&ffmpeg));
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]);
     cmd.arg(wav);
     match opts.format {
@@ -219,7 +234,7 @@ pub fn encode_from_wav(wav: &Path, out: &Path, opts: &EncodeOptions) -> Result<(
 /// `ffmpeg -version` 的第一行，用于在设置窗口里显示真实可用的编码器。
 pub fn ffmpeg_version() -> Option<String> {
     let ffmpeg = find_ffmpeg()?;
-    let out = Command::new(&ffmpeg).arg("-version").output().ok()?;
+    let out = silent(Command::new(&ffmpeg)).arg("-version").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     Some(format!("{} — {}", ffmpeg.display(), text.lines().next()?.trim()))
 }
@@ -255,6 +270,22 @@ mod tests {
         };
         let err = encode_from_wav(&dir, &dir.join("nope.flac"), &opts).unwrap_err();
         assert!(matches!(err, EncodeError::UnsupportedRate(44101)), "{err}");
+    }
+
+    /// WAV 走 `encode_from_wav` 是「什么都不做」：调用方必须把成品直接写到目标路径，
+    /// 不能先写中间文件再指望这里搬过去——CLI 曾因此「导出成功」却没产物。
+    #[test]
+    fn encode_is_a_noop_for_wav() {
+        let dir = std::env::temp_dir();
+        let out = dir.join("nbs_wav_noop_should_not_exist.wav");
+        let _ = std::fs::remove_file(&out);
+        let opts = EncodeOptions {
+            format: AudioFormat::Wav,
+            sample_rate: 44100,
+            channels: 2,
+        };
+        encode_from_wav(&dir.join("nbs_wav_noop_src.wav"), &out, &opts).unwrap();
+        assert!(!out.exists(), "这里不该产出任何东西");
     }
 
     /// 真跑一次 ffmpeg：需要环境里有可用编码器（原版 datafiles/ffmpeg.exe 或 PATH）。
