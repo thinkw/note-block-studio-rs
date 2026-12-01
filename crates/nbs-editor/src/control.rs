@@ -768,6 +768,7 @@ fn gate(state: &EditorState, op: &Op) -> Result<(), ErrorInfo> {
                     | crate::state::WindowKind::SchematicExport
                     | crate::state::WindowKind::TrackExport
                     | crate::state::WindowKind::PngExport
+                    | crate::state::WindowKind::FxVideoExport
                     | crate::state::WindowKind::SoundImport
             )
             .then_some(name)
@@ -4447,6 +4448,7 @@ fn window_by_name(name: &str) -> Result<crate::state::WindowKind, ErrorInfo> {
         "audio_export" => WindowKind::AudioExport,
         "datapack_export" => WindowKind::DatapackExport,
         "png_export" => WindowKind::PngExport,
+        "fx_video_export" => WindowKind::FxVideoExport,
         "schematic_export" => WindowKind::SchematicExport,
         other => {
             return Err(bad(

@@ -17,7 +17,7 @@ use crate::piano::{paint_piano_keys, DrawOpts, KeysHeld, KeysPlayed, PianoDraw, 
 use crate::state::{EditorState, UiFlags};
 use crate::theme::Theme;
 
-use super::keyboard::KeyboardLayout;
+use super::keyboard::{KeyboardLayout, BLACK_LIFT};
 use super::{FxInput, SharedFx};
 
 static VIEWPORT_ID: OnceLock<ViewportId> = OnceLock::new();
@@ -67,6 +67,36 @@ struct TransportView {
     speed: f32,
 }
 
+/// 离线导出的一帧时钟：`now`/`dt` 是秒，`position` 是播放头列号。
+/// 特效动画读的是墙上时钟与 egui 时间，逐帧导出不钉死就会和帧号错位。
+#[derive(Clone, Copy, Default)]
+pub struct FrameClock {
+    pub now: f64,
+    pub dt: f32,
+    pub position: f64,
+}
+
+/// 设了导出时钟就完全照它走，没设才用实时那一套。
+fn resolve_clock(
+    forced: Option<FrameClock>,
+    live: TransportView,
+    live_now: f64,
+    live_dt: f32,
+) -> (TransportView, f64, f32) {
+    match forced {
+        Some(clock) => (
+            TransportView {
+                position: clock.position,
+                playing: true,
+                speed: 1.0,
+            },
+            clock.now,
+            clock.dt,
+        ),
+        None => (live, live_now, live_dt),
+    }
+}
+
 struct FallbackClock {
     snapshot: TransportSnapshot,
     last: Instant,
@@ -96,13 +126,61 @@ impl FallbackClock {
     }
 }
 
+/// 底部琴键栏用多大倍率、画不画。
+///
+/// `wanted` 是导出那扇在界面 `piano_scale` 之上再乘的那一档：`None` = 浮窗，照界面那条；
+/// `Some(0)` = 不画；`Some(x)` = 界面那条 ×x。倍率再大也不能把画面吃光，至少给舞台留 120px。
+fn band_scale(area_h: f32, prefs_scale: f32, wanted: Option<f32>) -> (f32, bool) {
+    let clamp = |s: f32| s.min(((area_h - 120.0) / PANEL_HEIGHT).max(0.1)).max(0.1);
+    match wanted {
+        None => (clamp(prefs_scale), true),
+        Some(x) if x <= 0.0 => (clamp(prefs_scale), false),
+        Some(x) => (clamp(prefs_scale * x), true),
+    }
+}
+
+/// 浮窗与离线导出共用的分带：`(琴键栏, 舞台, 键盘摆放)`。
+///
+/// 开着钢琴时底部留一条 `PANEL_HEIGHT × scale`，命中线在条顶往下 `BLACK_LIFT`（白键面沿）。
+/// 关掉钢琴时那一条整块收回给舞台（用户拍的口径），键盘摆放仍按同样的 `scale` 算 ——
+/// 横向槽位不变，只把命中线钉到画面底缘：`fit` 会往下方推 `BLACK_LIFT × scale`，
+/// 所以锚点先抬回去那么多。
+fn band(area: Rect, scale: f32, piano: bool) -> (Rect, Rect, KeyboardLayout) {
+    if piano {
+        let panel_height = PANEL_HEIGHT * scale;
+        let panel = Rect::from_min_size(
+            Pos2::new(area.min.x, area.max.y - panel_height),
+            Vec2::new(area.width(), panel_height),
+        );
+        let stage = Rect::from_min_size(
+            area.min,
+            Vec2::new(area.width(), (area.height() - panel_height).max(1.0)),
+        );
+        (panel, stage, KeyboardLayout::fit(panel, scale, 27))
+    } else {
+        let anchor = Rect::from_min_size(
+            Pos2::new(area.min.x, area.max.y - BLACK_LIFT * scale),
+            Vec2::new(area.width(), 0.0),
+        );
+        let panel = Rect::from_min_size(
+            Pos2::new(area.min.x, area.max.y),
+            Vec2::new(area.width(), 0.0),
+        );
+        (panel, area, KeyboardLayout::fit(anchor, scale, 27))
+    }
+}
+
 pub struct FxWindowShared {
     fx: SharedFx,
     audio: Option<Shared>,
     visuals: Mutex<Visuals>,
     fallback: Mutex<FallbackClock>,
+    frame_clock: Mutex<Option<FrameClock>>,
     size: Mutex<Option<Vec2>>,
     close_requested: AtomicBool,
+    /// 底部琴键栏的额外倍率（口径见 [`band_scale`]）。浮窗不动这条，所以默认 `None` = 照界面那条；
+    /// 只有离线导出按界面那一条滑杆写它。不进 `Visuals`，免得被 `sync` 每帧冲掉。
+    piano_scale: Mutex<Option<f32>>,
 }
 
 impl FxWindowShared {
@@ -117,9 +195,17 @@ impl FxWindowShared {
                 last: now,
                 last_root: now,
             }),
+            frame_clock: Mutex::new(None),
             size: Mutex::new(None),
             close_requested: AtomicBool::new(false),
+            piano_scale: Mutex::new(None),
         }
+    }
+
+    /// 离线导出用：底部琴键栏在界面 `piano_scale` 之上再乘多少（`0` = 不画，整块高度给舞台）。
+    /// 键盘和特效吃同一个倍率，所以拖动时两者一起挪。
+    pub fn set_piano_scale(&self, factor: f32) {
+        *self.piano_scale.lock().unwrap_or_else(|e| e.into_inner()) = Some(factor);
     }
 
     fn audio_active(&self) -> bool {
@@ -152,6 +238,11 @@ impl FxWindowShared {
             fallback.last = now;
             fallback.last_root = now;
         }
+    }
+
+    /// 钉死/放开导出时钟。逐帧导出时每帧设一次，交互使用保持 `None`。
+    pub fn set_frame_clock(&self, clock: Option<FrameClock>) {
+        *self.frame_clock.lock().unwrap_or_else(|e| e.into_inner()) = clock;
     }
 
     pub fn take_close_requested(&self) -> bool {
@@ -224,24 +315,16 @@ impl FxWindowShared {
         }
 
         let visuals = self.visuals.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        // 琴键倍率再大也不能把整个浮窗吃光：至少给舞台留 120px。
-        let scale = visuals
-            .piano_scale
-            .min(((area.height() - 120.0) / PANEL_HEIGHT).max(0.1))
-            .max(0.1);
-        let panel_height = PANEL_HEIGHT * scale;
-        let panel = Rect::from_min_size(
-            Pos2::new(area.min.x, area.max.y - panel_height),
-            Vec2::new(area.width(), panel_height),
+        let wanted = *self.piano_scale.lock().unwrap_or_else(|e| e.into_inner());
+        let (scale, piano) = band_scale(area.height(), visuals.piano_scale, wanted);
+        let (panel, stage_area, keyboard) = band(area, scale, piano);
+        let forced = *self.frame_clock.lock().unwrap_or_else(|e| e.into_inner());
+        let (transport, now, dt) = resolve_clock(
+            forced,
+            self.transport(Instant::now()),
+            ctx.input(|i| i.time),
+            ctx.input(|i| i.stable_dt).clamp(0.0, 0.1),
         );
-        let stage_area = Rect::from_min_size(
-            area.min,
-            Vec2::new(area.width(), (area.height() - panel_height).max(1.0)),
-        );
-        let keyboard = KeyboardLayout::fit(panel, scale, 27);
-        let transport = self.transport(Instant::now());
-        let now = ctx.input(|i| i.time);
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         let p = ctx.layer_painter(LayerId::background());
 
         let mut fx = self.fx.lock();
@@ -275,22 +358,26 @@ impl FxWindowShared {
             flats: visuals.flags.flats,
             show_chart: false,
         };
-        paint_piano_keys(
-            &p,
-            &visuals.theme,
-            visuals.bank.as_deref(),
-            &PianoDraw {
-                layout: keyboard,
-                width: area.width(),
-                opts: &opts,
-                keys_held: visuals.keys_held,
-                key_played,
-                now,
-                pointer: None,
-                holding: false,
-                pressing: false,
-            },
-        );
+        // 关掉钢琴时整段不落笔（精灵图缺失时 `paint_piano_keys` 自己也是空转，
+        // 但这里得让「不画」这件事由开关说了算，而不是靠资源在不在）。
+        if piano {
+            paint_piano_keys(
+                &p,
+                &visuals.theme,
+                visuals.bank.as_deref(),
+                &PianoDraw {
+                    layout: keyboard,
+                    width: area.width(),
+                    opts: &opts,
+                    keys_held: visuals.keys_held,
+                    key_played,
+                    now,
+                    pointer: None,
+                    holding: false,
+                    pressing: false,
+                },
+            );
+        }
 
         let backdrop = if visuals.transparent {
             Color32::TRANSPARENT
@@ -357,6 +444,33 @@ mod tests {
     }
 
     #[test]
+    fn frame_clock_pins_everything_when_set() {
+        let live = TransportView {
+            position: 4.0,
+            playing: false,
+            speed: 2.0,
+        };
+        let (transport, now, dt) = resolve_clock(None, live, 9.0, 0.5);
+        assert_eq!(
+            (transport.position, transport.playing, now, dt),
+            (4.0, false, 9.0, 0.5),
+            "没钉时钟时照常透传实时值"
+        );
+
+        let forced = FrameClock {
+            now: 1.5,
+            dt: (1.0 / 60.0) as f32,
+            position: 34.5,
+        };
+        let (transport, now, dt) = resolve_clock(Some(forced), live, 9.0, 0.5);
+        assert_eq!(
+            (transport.position, transport.playing, transport.speed, now, dt),
+            (34.5, true, 1.0, 1.5, (1.0 / 60.0) as f32),
+            "钉了时钟就完全照帧号走"
+        );
+    }
+
+    #[test]
     fn fallback_clock_advances_only_while_playing() {
         let now = Instant::now();
         let mut paused = fallback(snapshot(false, 10.0));
@@ -388,22 +502,52 @@ mod tests {
         assert!(!got.playing, "到 marker_end 要停");
     }
 
+    /// 开着钢琴：底部留一条琴键栏，舞台停在条顶，命中线在条顶往下 `BLACK_LIFT`（白键面沿）。
     #[test]
     fn detached_layout_keeps_piano_outside_stage() {
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
-        let scale = 1.0;
-        let panel_height = PANEL_HEIGHT * scale;
-        let panel = Rect::from_min_size(
-            Pos2::new(area.min.x, area.max.y - panel_height),
-            Vec2::new(area.width(), panel_height),
-        );
-        let stage = Rect::from_min_size(
-            area.min,
-            Vec2::new(area.width(), area.height() - panel_height),
-        );
-        let keyboard = KeyboardLayout::fit(panel, scale, 27);
+        let (panel, stage, keyboard) = band(area, 1.0, true);
+        assert_eq!(panel.height(), PANEL_HEIGHT);
         assert_eq!(stage.max.y, panel.min.y);
-        assert_eq!(keyboard.origin.y, panel.min.y + super::super::keyboard::BLACK_LIFT);
+        assert_eq!(keyboard.origin.y, panel.min.y + BLACK_LIFT);
         assert!(keyboard.slots > 0);
+    }
+
+    /// 关掉钢琴（导出那扇的开关）：那一条高度整个收回给舞台，横向槽位与开着时逐像素
+    /// 一致，只把命中线钉到画面底缘 —— 换档不该让整台键盘左右跳。
+    #[test]
+    fn switching_the_piano_off_gives_the_whole_height_to_the_stage() {
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        for scale in [1.0, 0.75, 1.5] {
+            let (_, stage_on, keys_on) = band(area, scale, true);
+            let (panel, stage_off, keys_off) = band(area, scale, false);
+            assert_eq!(stage_off, area, "关掉钢琴舞台要吃满整幅");
+            assert!(stage_off.height() > stage_on.height());
+            assert_eq!(panel.height(), 0.0, "那条带不留高度");
+            assert_eq!(keys_off.origin.y, area.max.y, "命中线要落在画面底缘");
+            assert_eq!(keys_off.origin.x, keys_on.origin.x, "横向槽位不该跟着变");
+            assert_eq!(keys_off.slots, keys_on.slots);
+        }
+    }
+
+    /// 导出那扇的倍率档：`None` 照界面那条、`Some(0)` 不画、`Some(x)` 在界面那条之上**再乘**，
+    /// 画面矮时仍要给舞台留 120px。
+    #[test]
+    fn the_export_scale_sits_on_top_of_the_window_one() {
+        assert_eq!(band_scale(720.0, 1.0, None), (1.0, true));
+        assert_eq!(
+            band_scale(720.0, 1.0, Some(0.0)),
+            (1.0, false),
+            "0 是不画，横向槽仍照界面那条摆"
+        );
+        assert_eq!(band_scale(720.0, 1.0, Some(-1.0)), (1.0, false));
+        assert_eq!(band_scale(720.0, 1.0, Some(0.5)), (0.5, true));
+        assert_eq!(band_scale(720.0, 0.75, Some(2.0)), (1.5, true), "两档是相乘的");
+        assert_eq!(
+            band_scale(300.0, 1.0, Some(4.0)).0,
+            (300.0 - 120.0) / PANEL_HEIGHT,
+            "画面矮时夹到留 120px"
+        );
+        assert_eq!(band_scale(300.0, 1.0, Some(0.001)).0, 0.1);
     }
 }

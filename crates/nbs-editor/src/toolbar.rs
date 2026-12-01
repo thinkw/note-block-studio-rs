@@ -258,6 +258,14 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         state.emit(Command::ShowWindow(WindowKind::PngExport));
                         ui.close_menu();
                     }
+                    // 端口自加（用户要求「把这版导出做成界面」）：特效导成透明背景视频。
+                    if ui
+                        .button(tr("Effects video...", "特效视频…"))
+                        .clicked()
+                    {
+                        state.emit(Command::ShowWindow(WindowKind::FxVideoExport));
+                        ui.close_menu();
+                    }
                     if ui.button(tr("Schematic...", "Minecraft 原理图…")).clicked() {
                         state.emit(Command::OpenSchematicExport);
                         ui.close_menu();

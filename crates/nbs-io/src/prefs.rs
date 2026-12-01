@@ -146,6 +146,9 @@ pub struct Preferences {
     pub half_tick: crate::half_tick::HalfTickOptions,
     /// 端口自加（用户要求接唱片工坊那一档）：编码唱片数据箱 `.litematic` 的导出选项。
     pub disc_chest: crate::disc_chest::DiscChestOptions,
+    /// 端口自加（用户要求把特效视频导出做成界面）：透明背景特效视频的导出区间/帧率/
+    /// 启用特效/ffmpeg 路径。渲染端在 nbs-app，界面上那扇起子进程时按这份拼参数。
+    pub fx_video: crate::fx_video::FxVideoOptions,
     /// 原版 `[midi_import]` 段：勾了「记住我的更改」后，导入窗口里改的通道/鼓映射
     /// 会写进 GM 表并持久化到这里。`None` = 没改过，用出厂表。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,6 +372,7 @@ impl Default for Preferences {
             fractal: crate::fractal::FractalOptions::default(),
             half_tick: crate::half_tick::HalfTickOptions::default(),
             disc_chest: crate::disc_chest::DiscChestOptions::default(),
+            fx_video: crate::fx_video::FxVideoOptions::default(),
             midi_gm: None,
             midi_import: None,
             warning_schematic: false,

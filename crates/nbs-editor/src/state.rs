@@ -262,6 +262,9 @@ pub enum WindowKind {
     /// 「普通过道」直轨布局的结构/schematic 导出。
     TrackExport,
     PngExport,
+    /// 端口自加（用户要求「仿 PngExport 新开一扇挂在导出菜单下」）：特效视频导出。
+    /// 收起止秒、帧率、启用特效、ffmpeg 路径与输出目录，跑的是 nbs-app 那条 CLI。
+    FxVideoExport,
     /// 原版 `w_arpeggio`（`draw_window_macro_arpeggio.gml`）：140×130，只有一个规律框。
     Arpeggio,
     /// 原版 `w_portamento`（`draw_window_macro_portamento.gml`）：140×130，
@@ -349,6 +352,8 @@ impl WindowKind {
             // 原版 `draw_window_track_export.gml:13`：CN "导出直轨"。
             Self::TrackExport => tr("Track Export", "导出直轨"),
             Self::PngExport => tr("Export PNG chart", "导出 PNG 谱面"),
+            // 端口自加，原版没有对应文案。
+            Self::FxVideoExport => tr("Export Effects Video", "导出特效视频"),
             // 原版三个宏窗口的正文标题都是 `draw_text_dynamic(x1 + 8, y1 + 8, "Arpeggio")`
             // 这种不分语言的写法，中文界面里也保持英文，照抄。
             Self::Arpeggio => "Arpeggio",
@@ -710,6 +715,11 @@ pub enum DialogAction {
     /// 单列一个动作而不是复用 `PickMinecraftDir`，是因为回填的目标窗口和落点都不同——
     /// 共用的话「添加白名单」会把 `.minecraft` 改掉。
     PickControlDir,
+    /// 特效视频导出那扇「浏览…」：挑 ffmpeg 可执行文件。不做过滤器——那玩意装哪儿的都有，
+    /// 过滤 `*.exe` 只会让人在 mac/linux 上选不到东西。
+    PickFxVideoFfmpeg,
+    /// 特效视频导出那扇「浏览…」：挑输出目录（真目录选择器，同 `PickControlDir` 那一档）。
+    PickFxVideoOutDir,
 }
 
 impl DialogAction {
@@ -763,6 +773,8 @@ impl DialogAction {
             Self::PickFolder(_) => "",
             // 原版 get_directory 是目录选择器，没有过滤器。
             Self::PickMinecraftDir | Self::PickControlDir => "",
+            // 端口自加：特效视频那扇的两个框——ffmpeg 不做扩展名过滤（跨平台），目录框本来就没过滤器。
+            Self::PickFxVideoFfmpeg | Self::PickFxVideoOutDir => "",
         }
     }
 }
@@ -803,7 +815,12 @@ impl FileDialog {
         let ext = action.extension();
         let name = if let DialogAction::PickFolder(f) = action {
             f.placeholder().to_string()
-        } else if matches!(action, DialogAction::PickMinecraftDir | DialogAction::PickControlDir) {
+        } else if matches!(
+            action,
+            DialogAction::PickMinecraftDir
+                | DialogAction::PickControlDir
+                | DialogAction::PickFxVideoOutDir
+        ) {
             // 目录选择器没有文件名栏。
             String::new()
         } else if action.is_save() {
@@ -1077,13 +1094,24 @@ impl FileDialog {
                 ),
                 Vec::new(),
             ),
+            // 端口自加：特效视频那扇的两个「浏览…」。
+            DialogAction::PickFxVideoFfmpeg => (
+                tr("Select the ffmpeg executable", "选择 ffmpeg 可执行文件"),
+                Vec::new(),
+            ),
+            DialogAction::PickFxVideoOutDir => (
+                tr("Select a folder for the exported video", "选择视频输出目录"),
+                Vec::new(),
+            ),
         };
         PickerSpec {
             title: title.to_string(),
             filters,
             pick_folder: matches!(
                 self.action,
-                DialogAction::PickMinecraftDir | DialogAction::PickControlDir
+                DialogAction::PickMinecraftDir
+                    | DialogAction::PickControlDir
+                    | DialogAction::PickFxVideoOutDir
             ),
         }
     }
@@ -1451,6 +1479,11 @@ pub struct EditorState {
     pub fractal_options: nbs_io::FractalOptions,
     /// 端口自加：自家 20Hz 直轨布局的导出选项，随首选项落盘。
     pub half_tick_options: nbs_io::HalfTickOptions,
+    /// 端口自加（用户要求「把这版导出做成界面」）：特效视频导出的起止秒/帧率/启用特效/
+    /// ffmpeg 路径，随首选项落盘。渲染本体在 nbs-app，这里只拼参数起子进程。
+    pub fx_video_options: nbs_io::FxVideoOptions,
+    /// 那扇窗跑一次的当场状态（子进程通道、帧数、日志尾巴）——不落盘。
+    pub fx_video: crate::fx_video::FxVideoRun,
     /// 上次/当前预览算出的改写清单。窗口每次开、每次换模式都会重算，
     /// 导出成功后也用它给出「实际改写了什么」。
     pub maestro_report: Option<nbs_io::MaestroReport>,
@@ -1725,6 +1758,8 @@ impl EditorState {
         // 端口自加：fractal 投影导出选项（`[fractal]`），出厂 Linear + 奇偶分道。
         let fractal_options = prefs.fractal;
         let half_tick_options = prefs.half_tick.clone();
+        // 端口自加：特效视频导出选项（`[fx_video]`），出厂整段前 10 秒 @60fps。
+        let fx_video_options = prefs.fx_video.clone();
         // 端口自加：编码唱片数据箱的导出选项，出厂照上游 `defaultConfig`（20 t/s、resample、层高 8）。
         let disc_chest_options = prefs.disc_chest;
         // 原版 `load_settings` 的 `[midi_import]` 段：14 个 `w_midi_*` 标量 +
@@ -1848,6 +1883,8 @@ impl EditorState {
             maestro_options,
             fractal_options,
             half_tick_options,
+            fx_video_options,
+            fx_video: crate::fx_video::FxVideoRun::default(),
             disc_chest_options,
             maestro_report: None,
             maestro_error: None,
@@ -3126,6 +3163,7 @@ impl EditorState {
         self.prefs.schematic = self.schematic_options.clone();
         self.prefs.maestro = self.maestro_options.clone();
         self.prefs.fractal = self.fractal_options;
+        self.prefs.fx_video = self.fx_video_options.clone();
         self.prefs.half_tick = self.half_tick_options.clone();
         self.prefs.disc_chest = self.disc_chest_options;
         // MIDI 导入同理：`import_midi()` 结尾的 `save_settings()` 每次都把
