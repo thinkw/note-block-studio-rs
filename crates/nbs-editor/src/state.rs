@@ -263,7 +263,7 @@ pub enum WindowKind {
     TrackExport,
     PngExport,
     /// 端口自加（用户要求「仿 PngExport 新开一扇挂在导出菜单下」）：特效视频导出。
-    /// 收起止秒、帧率、启用特效、ffmpeg 路径与输出目录，跑的是 nbs-app 那条 CLI。
+    /// 收起止秒、帧率、启用特效、ffmpeg 路径，跑的是 nbs-app 那条 CLI；产物路径每次现弹保存框。
     FxVideoExport,
     /// 原版 `w_arpeggio`（`draw_window_macro_arpeggio.gml`）：140×130，只有一个规律框。
     Arpeggio,
@@ -718,8 +718,9 @@ pub enum DialogAction {
     /// 特效视频导出那扇「浏览…」：挑 ffmpeg 可执行文件。不做过滤器——那玩意装哪儿的都有，
     /// 过滤 `*.exe` 只会让人在 mac/linux 上选不到东西。
     PickFxVideoFfmpeg,
-    /// 特效视频导出那扇「浏览…」：挑输出目录（真目录选择器，同 `PickControlDir` 那一档）。
-    PickFxVideoOutDir,
+    /// 特效视频导出：**每次点导出都弹一次保存框**选产物完整路径。原来的「输出目录」那一栏
+    /// 退役了——目录 + 写死的文件名会在同目录里把上一个盖掉，而文件名本来就该由系统框给。
+    PickFxVideoSaveAs,
 }
 
 impl DialogAction {
@@ -735,6 +736,7 @@ impl DialogAction {
                 | Self::ExportDiscChest
                 | Self::SaveExtraNotes
                 | Self::SaveTranscriptionMidi
+                | Self::PickFxVideoSaveAs
                 // 原版选文件夹走的是 `get_save_filename_ext`（见 `picker_spec` 里那条），
                 // 不是目录选择器，所以这里也算「保存」式对话框。
                 | Self::PickFolder(_)
@@ -773,8 +775,11 @@ impl DialogAction {
             Self::PickFolder(_) => "",
             // 原版 get_directory 是目录选择器，没有过滤器。
             Self::PickMinecraftDir | Self::PickControlDir => "",
-            // 端口自加：特效视频那扇的两个框——ffmpeg 不做扩展名过滤（跨平台），目录框本来就没过滤器。
-            Self::PickFxVideoFfmpeg | Self::PickFxVideoOutDir => "",
+            // 端口自加：特效视频那扇的 ffmpeg 框不做扩展名过滤（跨平台）。
+            Self::PickFxVideoFfmpeg => "",
+            // 产物只往 .mov 里装——ProRes 4444 带 alpha 进 PR 认的就是这个容器。
+            // 过滤器只给默认值，用户在框里手打别的后缀不拦（见 `ExportHalfTick` 同一口径）。
+            Self::PickFxVideoSaveAs => "mov",
         }
     }
 }
@@ -817,9 +822,7 @@ impl FileDialog {
             f.placeholder().to_string()
         } else if matches!(
             action,
-            DialogAction::PickMinecraftDir
-                | DialogAction::PickControlDir
-                | DialogAction::PickFxVideoOutDir
+            DialogAction::PickMinecraftDir | DialogAction::PickControlDir
         ) {
             // 目录选择器没有文件名栏。
             String::new()
@@ -1094,14 +1097,15 @@ impl FileDialog {
                 ),
                 Vec::new(),
             ),
-            // 端口自加：特效视频那扇的两个「浏览…」。
+            // 端口自加：特效视频那扇的 ffmpeg 框。
             DialogAction::PickFxVideoFfmpeg => (
                 tr("Select the ffmpeg executable", "选择 ffmpeg 可执行文件"),
                 Vec::new(),
             ),
-            DialogAction::PickFxVideoOutDir => (
-                tr("Select a folder for the exported video", "选择视频输出目录"),
-                Vec::new(),
+            // 产物路径：容器只有 ProRes 4444 / .mov 这一档（PR 吃它的 alpha），所以过滤器就一条。
+            DialogAction::PickFxVideoSaveAs => (
+                tr("Export effects video", "导出特效视频"),
+                vec![filter("ProRes 4444 video (*.mov)", "*.mov")],
             ),
         };
         PickerSpec {
@@ -1109,9 +1113,7 @@ impl FileDialog {
             filters,
             pick_folder: matches!(
                 self.action,
-                DialogAction::PickMinecraftDir
-                    | DialogAction::PickControlDir
-                    | DialogAction::PickFxVideoOutDir
+                DialogAction::PickMinecraftDir | DialogAction::PickControlDir
             ),
         }
     }

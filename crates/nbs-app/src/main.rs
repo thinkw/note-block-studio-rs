@@ -7,7 +7,7 @@
 //! cargo run -p nbs-app -- --export-wav song.nbs out.wav
 //! cargo run -p nbs-app -- --export-midi song.nbs out.mid
 //! cargo run -p nbs-app -- --export-png song.nbs out.png
-//! cargo run -p nbs-app -- --export-fx-video song.nbs out/ --from 0 --to 10   # 透明背景特效视频
+//! cargo run -p nbs-app -- --export-fx-video song.nbs out/fx.mov --from 0 --to 10   # 透明背景特效视频
 //! cargo run -p nbs-app -- --export-schematic song.nbs out.schematic
 //! cargo run -p nbs-app -- song.nbs --control            # 界面 + 外部控制（127.0.0.1）
 //! ```
@@ -756,7 +756,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
              --export-audio <song.nbs> <out.mp3|wav|aiff|flac> [--rate N] [--channels N]  非 WAV 才经 ffmpeg 转码\n\
              --export-midi <song.nbs> <out.mid>        导出 SMF MIDI\n\
              --export-png <song.nbs> <out.png>         导出 PNG 谱面\n\
-             --export-fx-video <song.nbs> <outdir> [--from S --to S --fps N --w PX --h PX --ids a,b --params JSON --ffmpeg PATH --qa N,N]  导出透明背景特效视频\n\
+             --export-fx-video <song.nbs> <out.mov> [--from S --to S --fps N --w PX --h PX --ids a,b --params JSON --ffmpeg PATH --qa N,N]  导出透明背景特效视频\n\
              --export-schematic <song.nbs> <out.schematic>  导出原理图\n\
              --export-datapack <song.nbs> <out.zip|目录名>  导出 Minecraft 数据包\n\
              --export-nbp <song.nbs> <out.nbp>         导出选区片段\n\

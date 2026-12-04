@@ -4413,17 +4413,14 @@ fn file_dialog(state: &mut EditorState, ui: &mut Ui, save: bool) {
                 "添加允许外部控制读写的目录",
             )
             .to_string(),
-            // 端口自加：特效视频那扇的两个「浏览…」。
             crate::state::DialogAction::PickFxVideoFfmpeg => tr(
                 "Select the ffmpeg executable",
                 "选择 ffmpeg 可执行文件",
             )
             .to_string(),
-            crate::state::DialogAction::PickFxVideoOutDir => tr(
-                "Select a folder for the exported video",
-                "选择视频输出目录",
-            )
-            .to_string(),
+            crate::state::DialogAction::PickFxVideoSaveAs => {
+                tr("Export effects video", "导出特效视频").to_string()
+            }
             _ => format!(
                 "{}: *.{}   {}",
                 tr("File type", "文件类型"),
@@ -4453,7 +4450,6 @@ fn file_dialog(state: &mut EditorState, ui: &mut Ui, save: bool) {
             crate::state::DialogAction::PickFolder(_)
                 | crate::state::DialogAction::PickMinecraftDir
                 | crate::state::DialogAction::PickControlDir
-                | crate::state::DialogAction::PickFxVideoOutDir
         );
         if !pick_folder {
             ui.horizontal(|ui| {
@@ -9571,7 +9567,7 @@ fn png_export_window(state: &mut EditorState, ui: &mut Ui) {
 }
 
 /// 端口自加（用户要求「仿 PngExport 新开一扇挂在导出菜单下」）：特效视频导出。
-/// 正文（起止秒 / 帧率 / 启用特效 / ffmpeg 路径 / 输出目录 / 进度）在 `fx_video` 模块，
+/// 正文（起止秒 / 帧率 / 启用特效 / ffmpeg 路径 / 进度）在 `fx_video` 模块，
 /// 那扇窗自己只起 nbs-app 的子进程；这里只补上公共页脚。
 fn fx_video_export_window(state: &mut EditorState, ui: &mut Ui) {
     crate::fx_video::show(state, ui);

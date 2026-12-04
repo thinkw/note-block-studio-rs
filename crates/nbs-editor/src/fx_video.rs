@@ -1,9 +1,14 @@
 //! 特效视频导出（透明背景）：界面 + 子进程跑器。
 //!
 //! 渲染管线本体在 nbs-app（只有那边依赖 eframe），所以这扇窗起的是**本 exe 的子进程**：
-//! `nbs-rust --export-fx-video <song> <outdir> --spec <json>`。参数由
+//! `nbs-rust --export-fx-video <song> <产物完整路径> --spec <json>`。参数由
 //! [`nbs_io::FxVideoOptions`] 自己序列化，两端共用一份字段定义；进度走 stdout 上
 //! 每帧一行的 `fxv-progress <已写> <总数>`，其余行当日志尾巴收着。
+//!
+//! 产物文件名每次导出都现弹一次系统的保存框（`DialogAction::PickFxVideoSaveAs`）：
+//! 目录和名字都由用户在那一格里定，覆盖不覆盖由系统框自己问，所以同目录里不会
+//! 悄悄盖掉上一个。点「导出」只负责校验 + 弹框，**真起进程在确认之后**
+//! （`commands.rs` 的 `DialogConfirm`），取消整条链是空操作。
 //!
 //! 两处必须留神：
 //! - 起子进程前先 `save_prefs()`。子进程开机读的就是首选项里那份特效参数，不落盘的
@@ -107,7 +112,78 @@ pub fn song_seconds(state: &EditorState) -> f64 {
     ticks / f64::from(song.meta.tempo).max(0.01)
 }
 
-/// 起子进程。参数不合法、临时副本写不下、进程起不来——都走 `error`，窗口留在原地。
+/// 「导出」那一下：校验参数、确认 ffmpeg，然后弹系统的保存框。**这里还不起进程**——
+/// 路径是用户在那一格里选的，选完（`commands.rs` 的 `DialogConfirm`）才走 [`start`]。
+pub fn request_export(state: &mut EditorState) {
+    if state.fx_video.busy {
+        return;
+    }
+    let seconds = song_seconds(state);
+    if let Err(e) = state.fx_video_options.validate(seconds) {
+        return reject(state, e);
+    }
+    if state.fx_video_options.ffmpeg.trim().is_empty() {
+        return reject(
+            state,
+            tr(
+                "Point at an ffmpeg build first - without it nothing can be encoded.",
+                "先指一个 ffmpeg（「自动找」一般就能填上）——没有它编不出成片。",
+            )
+            .to_string(),
+        );
+    }
+    state.emit(Command::OpenDialog(DialogAction::PickFxVideoSaveAs));
+}
+
+/// 保存框的起始路径：上次导出选到哪，这次就从哪起；还没导过就看当前这首 .nbs 在哪。
+/// 给的是**完整路径**，因为 `FileDialog::for_action` 就从里面取目录和默认词干。
+pub fn dialog_initial(state: &EditorState) -> Option<PathBuf> {
+    let last = state.fx_video_options.out_file.trim();
+    if !last.is_empty() {
+        return Some(PathBuf::from(last));
+    }
+    state.doc.song.filename.clone()
+}
+
+/// 曲名是自由文本，先按和临时副本同一张表洗一遍：带个 `/` 或 `:` 会让保存框的
+/// 文件名栏直接吃掉后半截。
+fn sanitize(name: &str) -> String {
+    name.trim().replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+}
+
+/// 进文件名的数字：整数就不带小数点，`60.0` 帧率写成 `60`。
+fn num(v: f64) -> String {
+    if v == v.trunc() {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// 建议的文件名（含扩展名）：`<曲名>_<起>-<止>s_<fps>fps.mov`。曲名先取 `meta.name`，
+/// 没名字退回当前 .nbs 的文件名，两样都没有才用兜底词干；词干截 80 字符，
+/// 免得整句话名把文件名栏撑满。
+pub fn suggested_name(state: &EditorState) -> String {
+    let o = &state.fx_video_options;
+    let raw = sanitize(&state.doc.song.meta.name);
+    let raw = if raw.is_empty() {
+        state
+            .doc
+            .song
+            .filename
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| sanitize(&s.to_string_lossy()))
+            .unwrap_or_default()
+    } else {
+        raw
+    };
+    let raw = if raw.is_empty() { nbs_io::FX_VIDEO_FALLBACK_STEM.to_string() } else { raw };
+    let stem: String = raw.chars().take(80).collect();
+    format!("{}_{}-{}s_{}fps.mov", stem, num(o.start), num(o.end), num(o.fps))
+}
+
+/// 起子进程（保存框确认之后）。参数不合法、临时副本写不下、进程起不来——都走 `error`，窗口留在原地。
 pub fn start(state: &mut EditorState) {
     if state.fx_video.busy {
         return;
@@ -117,24 +193,15 @@ pub fn start(state: &mut EditorState) {
         Ok(frames) => frames,
         Err(e) => return reject(state, e),
     };
-    let out = state.fx_video_options.out_dir.trim().to_string();
-    let out_dir = PathBuf::from(&out);
-    if out.is_empty() {
+    let out_file = state.fx_video_options.out_file.trim().to_string();
+    if out_file.is_empty() {
         return reject(
             state,
-            tr("Pick an output folder first.", "先选一个输出目录。").to_string(),
+            tr("Pick a file name for the video first.", "先给视频选一个产物路径。").to_string(),
         );
     }
-    if let Err(e) = std::fs::create_dir_all(&out_dir) {
-        return reject(
-            state,
-            tr(
-                &format!("Cannot create the output folder: {e}"),
-                &format!("输出目录建不出来: {e}"),
-            )
-            .to_string(),
-        );
-    }
+    let out_path = PathBuf::from(&out_file);
+    // 目录不在这儿建：保存框只给得出已存在的目录，渲染端那步只是兜手敲命令行的情况。
     // 子进程开机读的就是首选项里那份特效参数，所以先把界面上的改动落盘。
     state.save_prefs();
     let source = match write_source(state) {
@@ -157,7 +224,7 @@ pub fn start(state: &mut EditorState) {
     };
     let args = state
         .fx_video_options
-        .cli_args(&source.to_string_lossy(), &out);
+        .cli_args(&source.to_string_lossy(), &out_file);
     let spawned = ProcCommand::new(&exe)
         .args(&args)
         .stdin(Stdio::null())
@@ -209,7 +276,6 @@ pub fn start(state: &mut EditorState) {
         });
     }
     drop(tx);
-    let raw = state.fx_video_options.ffmpeg.trim().is_empty();
     let run = &mut state.fx_video;
     run.begin();
     run.busy = true;
@@ -218,11 +284,8 @@ pub fn start(state: &mut EditorState) {
     run.rx = Some(rx);
     run.cancel = cancel;
     run.started = Some(Instant::now());
-    run.target = Some(out_dir.join(if raw {
-        nbs_io::FX_VIDEO_RAW_NAME
-    } else {
-        nbs_io::FX_VIDEO_OUTPUT_NAME
-    }));
+    // 产物就是用户选的那一个路径，两端不再各拼一次常量。
+    run.target = Some(out_path);
     state.set_message(tr(
         &format!("Exporting {frames} frames…"),
         &format!("正在导出 {frames} 帧…"),
@@ -251,12 +314,7 @@ fn write_source(state: &EditorState) -> Result<PathBuf, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let stem = state
-        .doc
-        .song
-        .meta
-        .name
-        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let stem = sanitize(&state.doc.song.meta.name);
     let path = std::env::temp_dir().join(format!(
         "nbs-rs-fx-{}-{}-{}.nbs",
         std::process::id(),
@@ -360,7 +418,8 @@ pub fn poll(state: &mut EditorState, ctx: &egui::Context) {
     }
 }
 
-/// 窗口正文：起止秒、帧率、启用特效、琴键栏（倍率 + 画不画）、ffmpeg 路径与输出目录，加进度和日志。
+/// 窗口正文：起止秒、帧率、启用特效、琴键栏（倍率 + 画不画）、ffmpeg 路径，加进度和日志。
+/// 产物路径不在这里填——点「导出」时弹一次系统保存框现选。
 /// 底部的「关闭」由 `windows.rs` 的 `footer` 收，和别的导出窗一个样。
 pub fn show(state: &mut EditorState, ui: &mut Ui) {
     ui.label(tr(
@@ -381,7 +440,6 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
     let mut abort = false;
     let mut defaults = false;
     let mut pick_ffmpeg = false;
-    let mut pick_out_dir = false;
     let mut whole = false;
     let mut to_end = false;
     let mut auto_ffmpeg = false;
@@ -512,24 +570,13 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
             ui.add(
                 TextEdit::singleline(&mut opts.ffmpeg)
                     .desired_width(320.0)
-                    .hint_text(tr("(empty = raw rgba stream)", "（留空 = 只出裸流）")),
+                    .hint_text(tr("(required - without it there is no video)", "（必填 · 留空不给导）")),
             );
             if ui.button(tr("Detect", "自动找")).clicked() {
                 auto_ffmpeg = true;
             }
             if ui.button(tr("Browse…", "浏览…")).clicked() {
                 pick_ffmpeg = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(tr("Output folder", "输出目录"));
-            ui.add(
-                TextEdit::singleline(&mut opts.out_dir)
-                    .desired_width(360.0)
-                    .hint_text(tr("(not picked yet)", "还没选")),
-            );
-            if ui.button(tr("Browse…", "浏览…")).clicked() {
-                pick_out_dir = true;
             }
         });
         ui.label(RichText::new(tr(
@@ -551,9 +598,6 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
     }
     if pick_ffmpeg {
         state.emit(Command::OpenDialog(DialogAction::PickFxVideoFfmpeg));
-    }
-    if pick_out_dir {
-        state.emit(Command::OpenDialog(DialogAction::PickFxVideoOutDir));
     }
 
     ui.separator();
@@ -604,9 +648,11 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
     }
 
     ui.separator();
+    // ffmpeg 空着就编不出成片，所以「导出」整条摁住（裸流那条路只留给手敲命令行）。
+    let no_ffmpeg = !busy && state.fx_video_options.ffmpeg.trim().is_empty();
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(!busy, egui::Button::new(tr("Export", "导出")))
+            .add_enabled(!busy && !no_ffmpeg, egui::Button::new(tr("Export", "导出")))
             .clicked()
         {
             export = true;
@@ -623,6 +669,25 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
         {
             defaults = true;
         }
+        if no_ffmpeg {
+            ui.label(
+                RichText::new(tr(
+                    "fill in ffmpeg first (\"Detect\" usually finds one) - the video cannot be encoded without it",
+                    "先填 ffmpeg（点「自动找」一般就有）——没有它导不了",
+                ))
+                .small()
+                .weak(),
+            );
+        } else {
+            ui.label(
+                RichText::new(tr(
+                    "asks where to write it, every time",
+                    "每次导出都会先问你写到哪个文件",
+                ))
+                .small()
+                .weak(),
+            );
+        }
     });
     if defaults {
         state.fx_video_options = nbs_io::FxVideoOptions {
@@ -637,7 +702,7 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
         ));
     }
     if export {
-        start(state);
+        request_export(state);
     }
     if abort {
         cancel(state);
@@ -699,5 +764,103 @@ mod tests {
         assert_eq!(run.written, 0);
         assert!(run.rx.is_none());
         assert!(run.temp.is_none());
+    }
+
+    /// `for_test()` 只钉界面档位，`fx_video_options` 是随 prefs 一起拷进来的——这台机器真导出
+    /// 过一次的话这里就是一组别的时间（实测 7.7–7.7 秒，`validate` 直接拒），所以用例自己钉死。
+    fn pinned_options() -> nbs_io::FxVideoOptions {
+        nbs_io::FxVideoOptions {
+            start: 0.0,
+            end: 10.0,
+            fps: 60.0,
+            ffmpeg: "D:/develop/ffmpeg/ffmpeg.exe".into(),
+            ..Default::default()
+        }
+    }
+
+    /// 「导出」那一下只做两件事：不合格就地报错，合格就弹保存框。**这一步绝不起进程**——
+    /// 真开始跑的是保存框确认之后的 `start`，所以取消整条链是空操作。
+    #[test]
+    fn export_asks_for_a_path_instead_of_spawning() {
+        let mut st = EditorState::for_test();
+        st.fx_video_options = pinned_options();
+        st.fx_video_options.ffmpeg.clear();
+        request_export(&mut st);
+        assert!(st.pending.is_empty(), "没指 ffmpeg 就不该弹框，更不该起进程");
+        assert!(st.fx_video.error.is_some(), "得当场说清为什么导不了");
+
+        st.fx_video = FxVideoRun::default();
+        st.fx_video_options.ffmpeg = "D:/develop/ffmpeg/ffmpeg.exe".into();
+        request_export(&mut st);
+        assert_eq!(
+            st.pending,
+            vec![Command::OpenDialog(DialogAction::PickFxVideoSaveAs)],
+            "参数合格 → 只弹一次保存框"
+        );
+    }
+
+    /// 建议名 = `<曲名>_<起>-<止>s_<fps>fps.mov`，且曲名里的非法字符先洗掉：
+    /// 冒号斜杠进了文件名栏，系统框会把后半截吃掉。
+    #[test]
+    fn the_suggested_name_carries_the_window_and_survives_a_messy_title() {
+        use crate::state::FileDialog;
+        let mut st = EditorState::for_test();
+        st.doc.song.meta.name = "The Last: Remote".into();
+        st.fx_video_options = nbs_io::FxVideoOptions {
+            start: 139.7,
+            end: 207.3,
+            fps: 60.0,
+            ..Default::default()
+        };
+        let name = suggested_name(&st);
+        assert_eq!(name, "The Last_ Remote_139.7-207.3s_60fps.mov");
+
+        // 框本身要长成「保存 + mov + 带过滤器」，原生和自绘两条路共用这一份。
+        let initial = dialog_initial(&st);
+        let mut dlg = FileDialog::for_action(DialogAction::PickFxVideoSaveAs, initial.as_ref(), None);
+        dlg.name = name;
+        assert!(dlg.save, "必须是保存框，才有「已存在，要不要覆盖」那一句");
+        assert_eq!(dlg.ext, "mov");
+        let spec = dlg.picker_spec();
+        assert_eq!(spec.filters.len(), 1, "容器只有 ProRes/.mov 一档，别列让人选错的");
+        assert_eq!(spec.filters[0].patterns, "*.mov");
+        assert!(!spec.pick_folder, "选的是文件，不是目录");
+    }
+
+    /// 曲名先 `meta.name`，没名字退回当前 .nbs 的文件名，两样都没有才用兜底词干；
+    /// 起始目录同理：上次导出选到哪就从哪起。
+    #[test]
+    fn the_suggested_name_and_start_dir_fall_back_in_order() {
+        let mut st = EditorState::for_test();
+        st.fx_video_options = pinned_options();
+        st.doc.song.meta.name = "".into();
+        st.doc.song.filename = Some(PathBuf::from("D:/keep/蓝色多瑙河.nbs"));
+        assert!(
+            suggested_name(&st).starts_with("蓝色多瑙河_"),
+            "没填曲名就用文件名：{}",
+            suggested_name(&st)
+        );
+        assert_eq!(dialog_initial(&st), Some(PathBuf::from("D:/keep/蓝色多瑙河.nbs")));
+
+        st.doc.song.filename = None;
+        assert_eq!(
+            suggested_name(&st),
+            format!("{}_0-10s_60fps.mov", nbs_io::FX_VIDEO_FALLBACK_STEM)
+        );
+        assert_eq!(dialog_initial(&st), None, "没存过也没导过 → 交给 for_action 兜到当前目录");
+
+        st.fx_video_options.out_file = "D:/prev/a.mov".into();
+        assert_eq!(dialog_initial(&st), Some(PathBuf::from("D:/prev/a.mov")));
+    }
+
+    /// 整句话长的曲名不进文件名（词干截 80 字符），否则文件名栏会被撑满。
+    #[test]
+    fn a_long_song_title_is_cut_out_of_the_name() {
+        let mut st = EditorState::for_test();
+        st.fx_video_options = pinned_options();
+        st.doc.song.meta.name = "很长".repeat(60);
+        let name = suggested_name(&st);
+        let stem = name.strip_suffix("_0-10s_60fps.mov").expect("后缀要还在");
+        assert_eq!(stem.chars().count(), 80, "按字符数截，不是按字节");
     }
 }

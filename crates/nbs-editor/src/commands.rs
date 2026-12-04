@@ -2380,6 +2380,9 @@ machine that is already built; change the machine or its speed and these chests 
         Command::OpenDialog(action) => {
             let initial = if action == DialogAction::SaveTranscriptionMidi {
                 state.transcription.preview.as_ref().map(|asset| PathBuf::from(&asset.name))
+            } else if action == DialogAction::PickFxVideoSaveAs {
+                // 特效视频的产物框：起始目录跟着上一次导出走，没导过才看当前这首在哪。
+                crate::fx_video::dialog_initial(state)
             } else if action.is_save() {
                 state.doc.song.filename.clone()
             } else {
@@ -2407,6 +2410,12 @@ machine that is already built; change the machine or its speed and these chests 
                 _ => None,
             };
             let mut dialog = FileDialog::for_action(action, initial.as_ref(), start.as_deref());
+            if action == DialogAction::PickFxVideoSaveAs {
+                // 目录仍由 `initial` 决定（上一次导出选到哪），只有文件名这一格现算：
+                // `<曲名>_<起>-<止>s_<fps>fps.mov`，见 `fx_video::suggested_name`。
+                dialog.name = crate::fx_video::suggested_name(state);
+                dialog.refresh();
+            }
             if action == DialogAction::ExportAudio {
                 // 原版把保存对话框的文件类型绑在所选导出格式上（.mp3/.wav/.aiff/.flac）。
                 if let Some(f) = audio_format(state) {
@@ -2553,18 +2562,20 @@ machine that is already built; change the machine or its speed and these chests 
                     });
                     state.save_prefs();
                 }
-                // 端口自加：特效视频那扇的两个「浏览…」。选完回到那扇窗（同一时间只开一个窗口，
+                // 端口自加：特效视频那扇的两个框。选完回到那扇窗（同一时间只开一个窗口，
                 // 系统框是叠上去的），填的是窗口自己的选项，不动首选项里别的字段。
                 DialogAction::PickFxVideoFfmpeg => {
                     state.fx_video_options.ffmpeg = path.to_string_lossy().into_owned();
                     state.file_dialog = None;
                     state.window = Some(WindowKind::FxVideoExport);
                 }
-                DialogAction::PickFxVideoOutDir => {
-                    // 目录选择器给的就是目录本身，和 PickControlDir 一样不取父目录。
-                    state.fx_video_options.out_dir = path.to_string_lossy().into_owned();
+                DialogAction::PickFxVideoSaveAs => {
+                    // 产物完整路径由用户在系统保存框里定的，界面不再拼目录 + 常量。
+                    // 到这里才算真的开始导出：取消那条路走 `DialogCancelled`，什么都不会写。
+                    state.fx_video_options.out_file = path.to_string_lossy().into_owned();
                     state.file_dialog = None;
                     state.window = Some(WindowKind::FxVideoExport);
+                    crate::fx_video::start(state);
                 }
                 DialogAction::ExportAudio => {
                     export_audio(state, &path);

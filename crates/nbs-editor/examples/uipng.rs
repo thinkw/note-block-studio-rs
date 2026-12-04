@@ -334,6 +334,14 @@ fn main() -> Result<(), String> {
             "minecraft-compat" => WindowKind::MinecraftCompat,
             // 端口自加的那扇：播放特效清单。
             "playback-effects" => WindowKind::PlaybackEffects,
+            // 特效视频导出那扇：数字和 ffmpeg 都钉成出厂档，免得本机存过的导出区间漏进图里。
+            "fx-video" => {
+                state.fx_video_options = nbs_io::FxVideoOptions {
+                    ffmpeg: "D:/develop/ffmpeg/ffmpeg.exe".into(),
+                    ..Default::default()
+                };
+                WindowKind::FxVideoExport
+            }
             // 事件乐器编辑窗：草稿值按原版落格默认摆好（tempo=10 t/s → 150；消音器层 2 → 3）。
             "edit-tempo" => {
                 state.event_edit.tempo = "150".into();

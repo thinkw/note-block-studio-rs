@@ -63,7 +63,7 @@ pub use half_tick::{
 pub use image_export::{export_png, render_image, ImageOptions};
 pub use fx_video::{
     default_ids as fx_video_default_ids, FxVideoOptions, FX_VIDEO_EXPORT_FLAG,
-    FX_VIDEO_OUTPUT_NAME, FX_VIDEO_PROGRESS_PREFIX, FX_VIDEO_RAW_NAME,
+    FX_VIDEO_FALLBACK_STEM, FX_VIDEO_PROGRESS_PREFIX,
 };
 pub use maestro::{
     export as export_maestro, preview as preview_maestro, MaestroOptions, MaestroReport, TimingMode,

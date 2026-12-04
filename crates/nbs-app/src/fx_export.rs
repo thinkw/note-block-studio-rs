@@ -3,7 +3,7 @@
 //! 两条入口共用这一套管线：
 //!
 //! ```text
-//! nbs-rust --export-fx-video <song.nbs> <输出目录> \
+//! nbs-rust --export-fx-video <song.nbs> <产物完整路径> \
 //!     --from 139.7 --to 207.3 --fps 60 --ids synthesia,block_row,pan_slots \
 //!     [--w 1920 --h 1080] [--ffmpeg D:/develop/ffmpeg/ffmpeg.exe] \
 //!     [--params {"synthesia":{"lanes":false}}] [--qa 300,900]
@@ -16,12 +16,13 @@
 //! 走的是真机同一条绘制路：`FxWindowShared::paint`（分离浮窗那块）画进一个透明视口，
 //! 每帧用 `ViewportCommand::Screenshot` 从 GPU 回读，反预乘成直通 alpha 后把裸 RGBA
 //! 直接喂给 ffmpeg 编 ProRes 4444（PR 原生吃它的 alpha）。ffmpeg 路径留空则只写
-//! `frames.rgba` 裸流供事后编码。
+//! 同词干的 `.rgba` 裸流供事后编码（界面那条路要求先填 ffmpeg，走不到这一档）。
 //!
 //! 时钟一律由 `FrameClock` 钉死（每帧 +1/fps），不跟墙上时间走，所以导出快慢不会
 //! 改变画面节奏——实时录屏「越录越慢」那个坑在这里从根上不存在。
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -34,7 +35,9 @@ use nbs_editor::EditorState;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
     pub song: PathBuf,
-    pub out_dir: PathBuf,
+    /// 产物的**完整路径**（目录 + 文件名），界面那扇弹系统保存框选出来的就是它。
+    /// 以前这里存的是目录、文件名由两个常量拼，同目录跑第二次会把上一个盖掉。
+    pub out_path: PathBuf,
     pub from: f64,
     pub to: f64,
     pub fps: f64,
@@ -60,7 +63,7 @@ impl Default for Job {
     fn default() -> Self {
         Self {
             song: PathBuf::new(),
-            out_dir: PathBuf::new(),
+            out_path: PathBuf::new(),
             from: 0.0,
             to: 10.0,
             fps: 60.0,
@@ -76,20 +79,30 @@ impl Default for Job {
     }
 }
 
+/// 挨着产物放一份别的后缀的文件：`D:\x\歌.mov` + `.rgba` → `D:\x\歌.rgba`。
+/// 裸流和 QA 帧都走它，为的是同一目录里多份产物别挤成同一个文件名。
+fn sidecar(out: &Path, suffix: &str) -> PathBuf {
+    let Some(stem) = out.file_stem() else { return out.to_path_buf() };
+    let mut name = OsString::from(stem);
+    name.push(suffix);
+    out.with_file_name(name)
+}
+
 impl Job {
     /// 要出多少帧。`to <= from` 时按 1 帧算，让调用方去报错而不是这里除零。
     pub fn frames(&self) -> usize {
         ((self.to - self.from) * self.fps).round().max(1.0) as usize
     }
 
-    /// 产物文件名（ffmpeg 那一档）。
+    /// 成片路径就是界面选定的那个完整路径，不再由目录 + 常量拼。
     pub fn movie(&self) -> PathBuf {
-        self.out_dir.join(nbs_io::FX_VIDEO_OUTPUT_NAME)
+        self.out_path.clone()
     }
 
-    /// 裸流那一档的产物名（没有 ffmpeg 时）。
+    /// 裸流那一档的产物名（没有 ffmpeg 时）：同词干换 `.rgba`。
+    /// 以前固定叫 `frames.rgba`，几份探针产物落在同一个目录就会互相盖。
     pub fn raw(&self) -> PathBuf {
-        self.out_dir.join(nbs_io::FX_VIDEO_RAW_NAME)
+        sidecar(&self.out_path, ".rgba")
     }
 
     pub fn target(&self) -> PathBuf {
@@ -114,15 +127,15 @@ impl Job {
         if !ffmpeg.is_empty() {
             self.ffmpeg = Some(PathBuf::from(ffmpeg));
         }
-        if self.out_dir.as_os_str().is_empty() && !options.out_dir.trim().is_empty() {
-            self.out_dir = PathBuf::from(options.out_dir.trim());
+        if self.out_path.as_os_str().is_empty() && !options.out_file.trim().is_empty() {
+            self.out_path = PathBuf::from(options.out_file.trim());
         }
     }
 
-    /// 解析 `--export-fx-video` 之后的参数：两个位置参数（曲子、输出目录）+ 若干旗标。
+    /// 解析 `--export-fx-video` 之后的参数：两个位置参数（曲子、产物完整路径）+ 若干旗标。
     /// 界面走 `--spec <JSON>`，手敲的人用 `--from/--to/...`。
     pub fn parse(args: &[String]) -> Result<Self, String> {
-        let usage = "用法: --export-fx-video <song.nbs> <输出目录> [--spec JSON] \
+        let usage = "用法: --export-fx-video <song.nbs> <产物完整路径> [--spec JSON] \
                      [--from S --to S --fps N] [--w PX --h PX] [--ids a,b] [--params JSON] \
                      [--piano X] [--keys 0|1] [--ffmpeg PATH] [--qa 30,900]";
         let mut job = Job::default();
@@ -182,14 +195,14 @@ impl Job {
             return Err(usage.into());
         }
         job.song = PathBuf::from(&positionals[0]);
-        job.out_dir = PathBuf::from(&positionals[1]);
+        job.out_path = PathBuf::from(&positionals[1]);
         job.validate()?;
         Ok(job)
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.song.as_os_str().is_empty() || self.out_dir.as_os_str().is_empty() {
-            return Err("要给曲子路径和输出目录".into());
+        if self.song.as_os_str().is_empty() || self.out_path.as_os_str().is_empty() {
+            return Err("要给曲子路径和产物完整路径".into());
         }
         if self.to <= self.from {
             return Err(format!("止秒 {} 必须大于起秒 {}", self.to, self.from));
@@ -383,7 +396,9 @@ impl Export {
         to_straight(&image.pixels, &self.dec, &self.enc, &mut self.scratch);
         self.sink.as_mut().expect("sink 在收尾前一直在").write(&self.scratch)?;
         if self.job.qa.contains(&expect) {
-            let path = self.job.out_dir.join(format!("qa-{expect:05}.png"));
+            // QA 帧跟着产物词干走（`歌.mov` → `歌-qa-00300.png`）：以前固定叫
+            // `qa-00300.png`，同目录导第二首就把上一首的那批盖了。
+            let path = sidecar(&self.job.out_path, &format!("-qa-{expect:05}.png"));
             if let Some(buf) = image::RgbaImage::from_raw(self.job.width, self.job.height, self.scratch.clone()) {
                 buf.save(&path).map_err(|e| format!("写 {} 失败: {e}", path.display()))?;
                 println!("QA 帧 {expect} → {}", path.display());
@@ -488,9 +503,13 @@ impl eframe::App for Export {
 /// 跑一次导出。`run_cli` 与界面起的子进程都走这里。
 pub fn run(job: Job) -> eframe::Result<()> {
     let total = job.frames();
-    if let Err(e) = std::fs::create_dir_all(&job.out_dir) {
-        eprintln!("创建输出目录失败: {e}");
-        std::process::exit(2);
+    // 位置参数现在是产物完整路径，所以建的是它的父目录。界面那条路里保存框只会给出
+    // 已存在的目录，这一句是兜手敲命令行时写了个不存在的目录。
+    if let Some(dir) = job.out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("创建输出目录失败: {e}");
+            std::process::exit(2);
+        }
     }
 
     let mut state = EditorState::new();
@@ -618,18 +637,61 @@ mod tests {
             fps: 60.0,
             ids: vec!["synthesia".into()],
             ffmpeg: "D:\\develop\\ffmpeg\\ffmpeg.exe".into(),
-            out_dir: "D:\\out".into(),
+            out_file: "D:\\out\\歌_139.7-207.3s_60fps.mov".into(),
             ..Default::default()
         };
-        let args = options.cli_args("D:\\songs\\demo.nbs", "D:\\out");
+        let args = options.cli_args("D:\\songs\\demo.nbs", "D:\\out\\歌_139.7-207.3s_60fps.mov");
         assert_eq!(args[0], nbs_io::FX_VIDEO_EXPORT_FLAG);
         let job = Job::parse(&args[1..]).expect("界面拼出来的命令行必须读得回来");
         assert_eq!(job.song, PathBuf::from("D:\\songs\\demo.nbs"));
-        assert_eq!(job.out_dir, PathBuf::from("D:\\out"));
+        assert_eq!(job.out_path, PathBuf::from("D:\\out\\歌_139.7-207.3s_60fps.mov"));
         assert_eq!((job.from, job.to, job.fps), (139.7, 207.3, 60.0));
         assert_eq!(job.ids, vec!["synthesia".to_string()]);
         assert_eq!(job.ffmpeg, Some(PathBuf::from("D:\\develop\\ffmpeg\\ffmpeg.exe")));
         assert_eq!(job.frames(), 4056, "67.6 秒 @60fps");
+    }
+
+    /// 界面上那行「产物：…」显示的路径必须就是渲染端真写出去的那个，两端不能各拼一次。
+    #[test]
+    fn the_rendered_path_is_the_one_the_ui_picked() {
+        let picked = "D:\\keep\\this\\last remote_139.7-207.3s_60fps.mov";
+        let options = nbs_io::FxVideoOptions {
+            ffmpeg: "D:\\develop\\ffmpeg\\ffmpeg.exe".into(),
+            out_file: picked.into(),
+            ..Default::default()
+        };
+        let args = options.cli_args("song.nbs", picked);
+        let job = Job::parse(&args[1..]).unwrap();
+        assert_eq!(job.target(), PathBuf::from(picked), "界面报哪就写哪");
+        assert_eq!(job.movie(), PathBuf::from(picked));
+
+        // 只有手敲命令行才允许不给 ffmpeg，那一份裸流换后缀、同目录同词干，
+        // 不会和上一份产物抢同一个文件名。
+        let mut no_ffmpeg = Job::parse(&args[1..]).unwrap();
+        no_ffmpeg.ffmpeg = None;
+        assert_eq!(
+            no_ffmpeg.target(),
+            PathBuf::from("D:\\keep\\this\\last remote_139.7-207.3s_60fps.rgba")
+        );
+        assert_eq!(
+            no_ffmpeg.raw().parent(),
+            PathBuf::from(picked).parent(),
+            "裸流留在用户选的那个目录里"
+        );
+    }
+
+    /// QA 帧跟着产物词干走，别再叫固定名 `qa-00300.png`（同目录导第二首会盖掉上一首的）。
+    #[test]
+    fn qa_frames_follow_the_output_stem() {
+        let job = Job {
+            out_path: PathBuf::from("D:\\out\\歌.mov"),
+            ffmpeg: None,
+            ..Default::default()
+        };
+        assert_eq!(sidecar(&job.out_path, "-qa-00300.png"), PathBuf::from("D:\\out\\歌-qa-00300.png"));
+        assert_eq!(sidecar(&job.out_path, ".rgba"), PathBuf::from("D:\\out\\歌.rgba"));
+        // 没有词干可换时原样返回，别把用户给的路径改得认不出来。
+        assert_eq!(sidecar(Path::new(""), ".rgba"), PathBuf::from(""));
     }
 
     #[test]
