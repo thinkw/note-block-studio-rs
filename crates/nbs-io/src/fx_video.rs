@@ -11,7 +11,7 @@ use nbs_core::tr;
 /// nbs-app 侧那个 CLI 旗标，界面起子进程时要用同一个字面量。
 pub const FX_VIDEO_EXPORT_FLAG: &str = "--export-fx-video";
 
-/// 导出区间、帧率、尺寸、启用特效与 ffmpeg 路径。
+/// 导出区间、帧率、尺寸、启用特效、琴键栏（倍率 + 画不画）与 ffmpeg 路径。
 ///
 /// `end` 填 0（或 ≤ `start`）表示「到曲终」，由界面在点「到曲终」时按当前曲子长度
 /// 写成具体秒数——渲染端始终看到一对确定的秒数，省得两侧各算一次长度。
@@ -29,9 +29,13 @@ pub struct FxVideoOptions {
     /// 启用的特效 id 名单（见 `FxStack::ids()`）。名单外的一律先关掉。
     pub ids: Vec<String>,
     /// 底部琴键栏的倍率，**在界面那条之上**再乘一次：`1.0` 就是窗口内播放时的高度。
-    /// 带顶就是音符的落点，键盘和特效吃同一个数，所以拖动时两者一起挪，不是两个旋钮。
-    /// `0` = 不画琴键栏，那一条高度整个收回给舞台。
+    /// 这条只决定**带高**（= 音符落点离画面底缘多远）；画不画键盘由 [`Self::draw_keyboard`]
+    /// 单独说，所以「不画键盘但留偏移」是可能的：倍率照留、勾去掉。
+    /// `0` = 没有这条带，落点钉画面底缘，此时画不画都没东西可画。
     pub piano_scale: f32,
+    /// 画不画琴键栏。`false` 且倍率 `>0` 时那条带**仍然留着**：键盘不画，落点仍在带顶，
+    /// 其余按勾选的特效照常画进那一条。倍率 `0` 时这条不参与。
+    pub draw_keyboard: bool,
     /// ffmpeg 可执行文件路径；留空则只写 `frames.rgba` 裸流（界面会把兜底路径显示出来）。
     pub ffmpeg: String,
     /// 上次用的输出目录，随首选项记路；渲染端以命令行的位置参数为准。
@@ -58,6 +62,7 @@ impl Default for FxVideoOptions {
             height: 1080,
             ids: default_ids(),
             piano_scale: 1.0,
+            draw_keyboard: true,
             ffmpeg: String::new(),
             out_dir: String::new(),
         }
@@ -94,8 +99,8 @@ impl FxVideoOptions {
         }
         if !(0.0..=4.0).contains(&self.piano_scale) {
             return Err(tr(
-                "The keyboard scale must be 0-4 (0 draws no keyboard).",
-                "琴键栏倍率只能是 0–4（0 = 不画琴键栏，整块高度给舞台）。",
+                "The keyboard scale must be 0-4 (0 leaves no band - the landing line sits at the bottom edge).",
+                "琴键栏倍率只能是 0–4（0 = 不留那条带，落点钉画面底缘；画不画键盘是另一条勾）。",
             )
             .to_string());
         }
@@ -229,6 +234,22 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<FxVideoOptions>("{}").unwrap().piano_scale,
             1.0
+        );
+        // 画不画键盘是新加的一条，老那份 JSON 里没这个键 ⇒ 必须读成「画」，
+        // 否则升级一次就把用户画面上的键盘悄悄抹了。
+        assert!(
+            serde_json::from_str::<FxVideoOptions>("{}").unwrap().draw_keyboard,
+            "缺键要落回出厂的「画」"
+        );
+        let with_keys = serde_json::to_string(&FxVideoOptions {
+            draw_keyboard: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&with_keys).unwrap()["draw_keyboard"],
+            serde_json::json!(false),
+            "键名拼错时 serde(default) 会静默给回 true，这条断言就是防那个"
         );
     }
 }

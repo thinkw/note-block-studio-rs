@@ -43,9 +43,12 @@ pub struct Job {
     pub height: u32,
     /// 启用哪些特效（id 见 `FxStack::ids()`）；不在名单里的一律先关掉。
     pub ids: Vec<String>,
-    /// 底部琴键栏在界面 `piano_scale` 之上再乘的倍率；`0` = 不画，整块高度给舞台。
-    /// 键盘和特效吃同一个数，所以这条一起挪两者。
+    /// 底部琴键栏在界面 `piano_scale` 之上再乘的倍率；这条只决定**带高＝音符落点的偏移量**，
+    /// `0` = 收回那条带给舞台，落点钉画面底缘。画不画键盘由 [`Job::draw_keyboard`] 单独说。
     pub piano_scale: f32,
+    /// 画不画琴键栏。`false` 且倍率 `>0` 时那条带仍留着（键盘不画、偏移照在）；
+    /// 倍率 `0` 时这条不参与。
+    pub draw_keyboard: bool,
     /// 按 id **局部覆盖**参数快照，只改点名的键，其余沿用首选项那份。
     pub params: Vec<(String, serde_json::Value)>,
     pub ffmpeg: Option<PathBuf>,
@@ -65,6 +68,7 @@ impl Default for Job {
             height: 1080,
             ids: vec!["synthesia".into(), "block_row".into(), "pan_slots".into()],
             piano_scale: 1.0,
+            draw_keyboard: true,
             params: Vec::new(),
             ffmpeg: None,
             qa: vec![30],
@@ -105,6 +109,7 @@ impl Job {
         self.height = options.height;
         self.ids = options.ids.clone();
         self.piano_scale = options.piano_scale;
+        self.draw_keyboard = options.draw_keyboard;
         let ffmpeg = options.ffmpeg.trim();
         if !ffmpeg.is_empty() {
             self.ffmpeg = Some(PathBuf::from(ffmpeg));
@@ -119,7 +124,7 @@ impl Job {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let usage = "用法: --export-fx-video <song.nbs> <输出目录> [--spec JSON] \
                      [--from S --to S --fps N] [--w PX --h PX] [--ids a,b] [--params JSON] \
-                     [--piano X] [--ffmpeg PATH] [--qa 30,900]";
+                     [--piano X] [--keys 0|1] [--ffmpeg PATH] [--qa 30,900]";
         let mut job = Job::default();
         let mut positionals: Vec<String> = Vec::new();
         let mut index = 0;
@@ -160,6 +165,7 @@ impl Job {
                     job.params = map.into_iter().collect();
                 }
                 "--piano" => job.piano_scale = number(value)? as f32,
+                "--keys" => job.draw_keyboard = number(value)? != 0.0,
                 "--ffmpeg" => {
                     job.ffmpeg = (!value.is_empty()).then(|| PathBuf::from(value));
                 }
@@ -199,7 +205,7 @@ impl Job {
         }
         if !(0.0..=4.0).contains(&self.piano_scale) {
             return Err(format!(
-                "琴键栏倍率只能是 0–4（0 = 不画），当前 {}",
+                "琴键栏倍率只能是 0–4（0 = 不留那条带，落点钉画面底缘），当前 {}",
                 self.piano_scale
             ));
         }
@@ -532,11 +538,14 @@ pub fn run(job: Job) -> eframe::Result<()> {
     }
     let active: Vec<String> = state.fx.lock().stack.active().to_vec();
     let tps = f64::from(state.doc.song.meta.tempo);
-    // 琴键栏那句要说清是「界面那条 ×倍率」还是「不画」：报出来的数得和画面量得上。
+    // 琴键栏要分开报两件事：那条带留不留（= 音符落点的偏移量）和键盘画不画 ——
+    // 现在这是两个控件，混成一句就对不上画面了。
     let keys = if job.piano_scale <= 0.0 {
-        "不画".to_string()
+        "不画（倍率 0：那条带收回给舞台，落点钉画面底缘）".to_string()
+    } else if job.draw_keyboard {
+        format!("画（界面那条 ×{}，落点在带顶）", trim_num(job.piano_scale as f64))
     } else {
-        format!("界面那条 ×{}", trim_num(job.piano_scale as f64))
+        format!("不画（仍留界面那条 ×{} 的带，落点在带顶）", trim_num(job.piano_scale as f64))
     };
     println!(
         "{tps} 列/秒，导出 {:.2}–{:.2} 秒共 {total} 帧（{}fps，{}×{}），启用特效 {active:?}，琴键栏 {keys}",
@@ -555,7 +564,7 @@ pub fn run(job: Job) -> eframe::Result<()> {
         }
     };
     let window = FxWindowShared::new(state.fx.clone(), state.audio.clock(), &state);
-    window.set_piano_scale(job.piano_scale);
+    window.set_piano(job.piano_scale, job.draw_keyboard);
     let (dec, enc) = gamma_tables();
     let app = Export {
         state,
@@ -642,7 +651,8 @@ mod tests {
         assert_eq!(job.piano_scale, 1.0, "出厂就是窗口内播放那条高度");
     }
 
-    /// 琴键栏倍率：`--piano 0` 才是不画；界面那条路走 `--spec`，字段名要和结构体一致。
+    /// 琴键栏倍率：`--piano 0` 是把那条带收回（落点钉底缘）；界面那条路走 `--spec`，
+    /// 字段名要和结构体一致。
     #[test]
     fn the_keyboard_band_scale_reaches_the_job() {
         let off = Job::parse(&["s.nbs".into(), "o".into(), "--piano".into(), "0".into()]).unwrap();
@@ -657,6 +667,43 @@ mod tests {
         let via = Job::parse(&["s.nbs".into(), "o".into(), "--spec".into(), spec.spec()]).unwrap();
         assert_eq!(via.piano_scale, 0.5);
         assert!(Job::parse(&["s.nbs".into(), "o".into(), "--piano".into(), "9".into()]).is_err());
+    }
+
+    /// 琴键栏拆成两个控件：倍率只管那条带留多高（= 落点偏移量），`--keys` 只管画不画键盘。
+    /// 「不画键盘但偏移照留」就是 `(倍率>0, keys=0)` 这一档，靠命令行也得能表达。
+    #[test]
+    fn the_keyboard_switch_and_the_band_scale_are_two_separate_knobs() {
+        let bare = Job::parse(&[
+            "s.nbs".into(),
+            "o".into(),
+            "--piano".into(),
+            "1.5".into(),
+            "--keys".into(),
+            "0".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            (bare.piano_scale, bare.draw_keyboard),
+            (1.5, false),
+            "关掉键盘不该把那条带一起收回"
+        );
+        let drawn = Job::parse(&["s.nbs".into(), "o".into(), "--keys".into(), "1".into()]).unwrap();
+        assert!(drawn.draw_keyboard);
+        let spec = nbs_io::FxVideoOptions {
+            piano_scale: 1.25,
+            draw_keyboard: false,
+            ..Default::default()
+        };
+        let via = Job::parse(&["s.nbs".into(), "o".into(), "--spec".into(), spec.spec()]).unwrap();
+        assert_eq!(
+            (via.piano_scale, via.draw_keyboard),
+            (1.25, false),
+            "界面那扇的两个控件都得吃到"
+        );
+        assert!(
+            Job::parse(&["s.nbs".into(), "o".into(), "--keys".into(), "on".into()]).is_err(),
+            "--keys 只认数字，别悄悄把拼错当成关掉"
+        );
     }
 
     #[test]

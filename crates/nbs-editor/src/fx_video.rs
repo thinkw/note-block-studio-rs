@@ -360,7 +360,7 @@ pub fn poll(state: &mut EditorState, ctx: &egui::Context) {
     }
 }
 
-/// 窗口正文：起止秒、帧率、启用特效、琴键栏倍率、ffmpeg 路径与输出目录，加进度和日志。
+/// 窗口正文：起止秒、帧率、启用特效、琴键栏（倍率 + 画不画）、ffmpeg 路径与输出目录，加进度和日志。
 /// 底部的「关闭」由 `windows.rs` 的 `footer` 收，和别的导出窗一个样。
 pub fn show(state: &mut EditorState, ui: &mut Ui) {
     ui.label(tr(
@@ -470,7 +470,9 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
         });
         // 端口自加（用户：导出要带上钢琴，而且「钢琴和特效一起挪动，不要分开调」）：
         // 一条倍率乘在界面 `piano_scale` 之上，琴键栏和特效吃同一个数 ——
-        // 带顶就是音符落点，所以拖动时键盘和落点必然一起走。`0` = 不画，那条高度还给舞台。
+        // 带顶就是音符落点，所以拖动时键盘和落点必然一起走。
+        // 画不画键盘是另一条勾（用户：「不画也可以有偏移」）：去掉勾只是不画那排键，
+        // 那条带照留、落点不动；只有倍率 `0` 才把带收回给舞台。
         ui.horizontal(|ui| {
             ui.label(tr("Keyboard", "琴键栏"));
             ui.add(
@@ -480,21 +482,30 @@ pub fn show(state: &mut EditorState, ui: &mut Ui) {
                     .max_decimals(2)
                     .suffix(" ×"),
             );
-            if ui.button(tr("as in the window", "界面那条 ×1")).clicked() {
-                opts.piano_scale = 1.0;
-            }
-            if ui.button(tr("no keyboard", "不画")).clicked() {
-                opts.piano_scale = 0.0;
-            }
+            let band = opts.piano_scale > 0.0;
+            let mut draw = opts.draw_keyboard;
+            ui.add_enabled_ui(band, |ui| {
+                ui.checkbox(&mut draw, tr("draw keys", "画琴键栏"));
+            });
+            opts.draw_keyboard = draw;
             let px = crate::piano::PANEL_HEIGHT * keys_base * opts.piano_scale.max(0.0);
-            ui.label(
-                RichText::new(tr(
-                    &format!("≈ {px:.0} px, and the landing line moves with it"),
-                    &format!("≈ {px:.0} px（带上缘＝音符落点，两者一起挪）"),
-                ))
-                .small()
-                .weak(),
-            );
+            let (en, zh) = if !band {
+                (
+                    "no band - the landing line sits on the bottom edge".to_string(),
+                    "无偏移，落点钉画面底缘（键盘不画）".to_string(),
+                )
+            } else if draw {
+                (
+                    format!("≈ {px:.0} px, band top = the landing line"),
+                    format!("≈ {px:.0} px（带上缘＝音符落点）"),
+                )
+            } else {
+                (
+                    format!("keys hidden, band kept ≈ {px:.0} px, landing line still at its top"),
+                    format!("键盘不画，仍留 ≈ {px:.0} px（落点仍在带顶）"),
+                )
+            };
+            ui.label(RichText::new(tr(&en, &zh)).small().weak());
         });
         ui.horizontal(|ui| {
             ui.label(tr("ffmpeg", "ffmpeg 路径"));
