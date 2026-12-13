@@ -401,13 +401,14 @@ impl Song {
         out
     }
 
-    /// 生成一首用于演示的测试曲（也方便打开程序就能看到效果）。
+    /// 一首内容固定的演示曲，只给各 crate 的用例当靶子用。
+    /// 2026-12-13 起开机不再载它（开机是一格空白工作区，见 `EditorState::new()`）。
     pub fn demo() -> Self {
         Self::demo_in(crate::lang())
     }
 
-    /// 按指定语言生成演示曲：手里有 `prefs.language` 的调用方（`EditorState::new()`）
-    /// 走这条，别为了描述那一句去翻全局语言开关。
+    /// 按指定语言生成演示曲：手里有 `prefs.language`、又不想翻全局开关的调用方走这条
+    /// （描述那一句是「生成那一刻」定型的）。
     pub fn demo_in(lang: u8) -> Self {
         let mut song = Self::new();
         song.meta.name = "Rust Rewrite Demo".into();

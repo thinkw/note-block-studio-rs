@@ -1,7 +1,7 @@
 //! Open Note Block Studio — Rust 重写版桌面入口 + 无界面批处理 CLI。
 //!
 //! ```text
-//! cargo run -p nbs-app                                 # 打开演示曲（GUI）
+//! cargo run -p nbs-app                                 # 空白工作区（GUI）
 //! cargo run -p nbs-app -- path/to/song.nbs            # 直接打开 .nbs
 //! cargo run -p nbs-app -- --info song.nbs             # 打印歌曲信息
 //! cargo run -p nbs-app -- --export-wav song.nbs out.wav
@@ -77,8 +77,8 @@ struct NbsApp {
 
 impl NbsApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // 语言要在建状态之前定好：演示曲描述、下面这条启动就写进状态栏的提示，
-        // 都是「生成那一刻」定型的（原版同样在 load_settings 里先把 language 读好）。
+        // 语言要在建状态之前定好：下面那条启动就写进状态栏的提示是「生成那一刻」
+        // 定型的，欢迎窗和菜单文案也按它画（原版同样在 load_settings 里先把 language 读好）。
         nbs_editor::set_language(nbs_io::prefs::Preferences::load().language);
         let mut state = EditorState::new();
         // 文件选择交给系统组件（原版的选框就是 Win32 的），编辑器只提请求。
@@ -115,12 +115,10 @@ impl NbsApp {
         if let Some(arg) = std::env::args().nth(1) {
             let path = PathBuf::from(arg);
             if path.extension().and_then(|s| s.to_str()) == Some("nbs") {
-                // 原版启动文件走 load_song(fn, 0, 1)：替换第 1 个标签，取消则保留原曲。
-                nbs_editor::commands::dispatch(
-                    &mut state,
-                    Command::OpenReplacingFirst(Some(path)),
-                    &cc.egui_ctx,
-                );
+                // 端口自加（2026-12-13）：启动文件和菜单打开走同一条路——开机那一格是
+                // 没动过的空白，直接被这份文件填上；用户已经敲过东西才另开标签。
+                // 原版是 `load_song(fn, 0, 1)` 替换首标签，这里不再复刻那套确认框。
+                nbs_editor::commands::dispatch(&mut state, Command::OpenPath(path), &cc.egui_ctx);
             }
         }
         // 外部控制：命令行、环境变量、设置页三层都没点名就一行代码都不多跑

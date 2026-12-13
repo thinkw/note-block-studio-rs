@@ -185,6 +185,16 @@ impl EditorState {
     }
 }
 
+/// 要音符的用例自己铺靶子曲：2026-12-13 起开机是一格空白工作区，
+/// `for_test()` 只剩「出厂界面档位」这一层含义，不再顺手带一首演示曲。
+/// 演示曲（`Song::demo`）现在只给用例当靶子用。
+#[cfg(test)]
+fn demo_state() -> EditorState {
+    let mut s = EditorState::for_test();
+    s.doc.replace_song(nbs_core::model::Song::demo());
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,7 +203,8 @@ mod tests {
     fn editor_state_defaults() {
         let _prefs = isolate_prefs();
         let s = EditorState::for_test();
-        assert!(s.doc.song.total_blocks > 0);
+        assert_eq!(s.doc.song.total_blocks, 0, "开机是一格空白工作区，不带演示曲");
+        assert!(s.doc.is_untouched_blank(), "开机那一格要能被开档 / 导入直接填掉");
         assert!(s.doc.history.can_undo() == false);
     }
 
@@ -201,7 +212,7 @@ mod tests {
     #[test]
     fn ui_renders_one_frame_offscreen() {
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
         crate::fonts::warm_up(&ctx);
         let input = egui::RawInput {
@@ -1670,7 +1681,7 @@ mod gui_window_tests {
     #[test]
     fn datapack_window_dialog_and_folder_output_are_real() {
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
 
         // ShowWindow 会像原版首帧那样把 dat_name 预填成歌曲名。
@@ -1809,7 +1820,7 @@ mod gui_window_tests {
     fn maestro_menu_entry_notice_dialog_and_file_are_real() {
         let _prefs = crate::isolate_prefs();
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
         state.window = None; // for_test() 带着开机欢迎窗，先关掉再走入口
         state.prefs.warning_maestro = false;
@@ -1947,7 +1958,7 @@ mod gui_window_tests {
     fn fractal_menu_entry_notice_dialog_and_file_are_real() {
         let _prefs = crate::isolate_prefs();
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
         state.window = None; // for_test() 带着开机欢迎窗，先关掉再走入口
         state.prefs.warning_fractal = false;
@@ -2089,7 +2100,7 @@ mod gui_window_tests {
     fn half_tick_menu_entry_dialog_and_file_are_real() {
         let _prefs = crate::isolate_prefs();
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
         state.window = None;
 
@@ -2202,7 +2213,7 @@ mod gui_window_tests {
     fn disc_chest_menu_entry_notice_dialog_and_file_are_real() {
         let _prefs = crate::isolate_prefs();
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
         state.window = None; // for_test() 带着开机欢迎窗，先关掉再走入口
         state.prefs.warning_disc_chest = false;
@@ -2369,7 +2380,7 @@ mod gui_window_tests {
     #[test]
     fn datapack_export_refuses_too_many_subfolders() {
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
         state.prefs.language = 1;
         dispatch(
@@ -2418,7 +2429,7 @@ mod gui_window_tests {
     #[test]
     fn clicking_window_controls_drives_the_export() {
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
         state.prefs.language = 1;
         dispatch(
@@ -2549,7 +2560,7 @@ mod gui_window_tests {
     fn clicking_through_the_schematic_export_window() {
         let ctx = egui::Context::default();
         let _prefs = isolate_prefs();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
         // 原版第一次会写 settings.ini 记住「警告已看过」，测试预置成已看过，不碰用户配置。
         state.prefs.warning_schematic = true;
@@ -2972,9 +2983,10 @@ mod gui_window_tests {
         assert_eq!(state.window, None, "创建歌曲应当关掉欢迎窗");
     }
 
-    /// 欢迎窗「打开歌曲」必须走 replace=1 的打开框；取消后欢迎窗收起但原标签不动。
+    /// 欢迎窗「打开歌曲」和菜单打开共用一条路（2026-12-13 起「替换首标签 + 保存确认」
+    /// 那一套命令家族删掉了）：点它开文件框，取消后欢迎窗收起、原标签一格不少。
     #[test]
-    fn greeting_load_button_opens_the_replace_dialog() {
+    fn greeting_load_button_opens_the_file_dialog() {
         let _prefs = isolate_prefs();
         let ctx = egui::Context::default();
         let mut state = EditorState::for_test();
@@ -2985,13 +2997,8 @@ mod gui_window_tests {
 
         click_text(&mut state, &ctx, "打开歌曲");
         assert_eq!(state.window, Some(WindowKind::FileOpen));
-        assert_eq!(
-            state.pending_replace.as_ref().map(|p| p.target),
-            Some(first)
-        );
         click_text(&mut state, &ctx, "取消");
         assert_eq!(state.window, None);
-        assert!(state.pending_replace.is_none());
         assert_eq!(state.active_tab(), Some(first));
         assert_eq!(state.store.len(), 1);
     }
@@ -4715,7 +4722,7 @@ mod gui_window_tests {
         let mut state = EditorState::for_test();
         state.prefs.language = 1;
         state.window = None;
-        // 空谱起步：`EditorState::new()` 自带演示曲，全选会连它一起抬进选区。
+        // 空谱起步，免得以后开机那一格又带上东西，全选会把它一起抬进选区。
         state.doc.replace_song(nbs_core::model::Song::new());
         for (col, key) in [(0u32, 50u8), (1, 52), (2, 55)] {
             state
@@ -6505,7 +6512,7 @@ mod fx_wiring_tests {
     fn a_stage_effect_takes_the_center_panel_and_keeps_the_piano_panel() {
         let _prefs = isolate_prefs();
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
 
         frame(&mut state, &ctx);
@@ -6555,7 +6562,7 @@ mod fx_wiring_tests {
     fn an_overlay_effect_keeps_the_grid_and_demands_the_piano_panel() {
         let _prefs = isolate_prefs();
         let ctx = egui::Context::default();
-        let mut state = EditorState::for_test();
+        let mut state = demo_state();
         state.theme.apply(&ctx);
         state.flags.show_piano = false;
 

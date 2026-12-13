@@ -466,15 +466,6 @@ pub struct PendingClose {
     pub previous: Option<crate::tabs::SongId>,
 }
 
-/// 欢迎窗 / 启动文件的 `load_song(..., replace = 1)`：先替换第 1 个标签，再载入新歌。
-#[derive(Clone, Debug)]
-pub struct PendingReplace {
-    pub target: crate::tabs::SongId,
-    pub previous: Option<crate::tabs::SongId>,
-    /// `None` = 还在等用户从打开框选文件。
-    pub path: Option<PathBuf>,
-}
-
 /// 标签条右键菜单的现场（用户要求 #131）。
 #[derive(Clone, Copy, Debug)]
 pub struct TabMenu {
@@ -1368,8 +1359,6 @@ pub struct EditorState {
     pub pending_dialog: Option<FileDialog>,
     /// 关标签走到「先保存」这一步时挂住的现场（用户要求 #131）。
     pub pending_close: Option<PendingClose>,
-    /// 欢迎窗 / 启动文件替换首标签的现场（用户要求 #131）。
-    pub pending_replace: Option<PendingReplace>,
     /// 标签条右键菜单；点外或选完一条即清。
     pub tab_menu: Option<TabMenu>,
     /// 标签拖拽；起拖后屏蔽其它输入，松手才重排。
@@ -1687,10 +1676,11 @@ fn load_bundled_text(name: &str) -> Option<String> {
 impl EditorState {
     pub fn new() -> Self {
         let mut prefs = Preferences::load();
-        // 演示曲的说明是「生成那一刻」定型的文案，按 prefs 的语言显式传进去；
-        // 这里不翻全局开关——new() 会加载采样、开音频设备，占着全局会把并行跑的
-        // 单测串台（其余状态串都是绘制时现翻的）。
-        let song = nbs_core::model::Song::demo_in(prefs.language);
+        // 开机是一格空白工作区（端口自加，2026-12-13 拍板）：原版这里塞的是一首演示曲
+        // （`Song::demo_in`，只留作测试靶子）。空白格用的是 `Command::New` 同一份
+        // `Song::new()`，所以它天然满足 `Document::is_untouched_blank`，之后开档 / 导入
+        // 会直接填进这一格而不是再压一个标签。
+        let song = nbs_core::model::Song::new();
         let bank = SoundBank::load_auto(prefs.sounds_dir_path().as_deref());
         // 端口自加（用户要求 #94）：老版本首选项存的是设备名，这里认一次并换成系统给的
         // 稳定 ID（改名、重插、换驱动都还认得同一台）；那台已经不在了就清空、跟着系统
@@ -1830,7 +1820,6 @@ impl EditorState {
             control_info: None,
             pending_dialog: None,
             pending_close: None,
-            pending_replace: None,
             tab_menu: None,
             tab_drag: None,
             pending_close_set: None,
@@ -2165,6 +2154,68 @@ impl EditorState {
         id
     }
 
+    /// 载入一份新歌（开档 / 导入 MIDI / 导入 schematic）落到哪一格：有「没动过的空白
+    /// 标签」就填进那一格、不新增标签，否则按原版另开一个压到标签条末尾
+    /// （`open_song_nbs.gml:50-53` / `open_midi.gml:35-37`）。两条路都把视口、播放头、
+    /// 区间跟着出厂界面状态一起归零。
+    ///
+    /// 端口自加（2026-12-13 拍板）：开机是一格空白工作区，导入直接把它用掉，
+    /// 标签条不会越导越长。台前那一格优先（人正看着它），其余按标签条顺序取第一个。
+    /// 判据见 [`nbs_core::Document::is_untouched_blank`]——敲过音符、存过盘、
+    /// 甚至只改过 tempo 或层名的格子都不算空白，一律走新建。
+    pub fn park_song(&mut self, song: nbs_core::model::Song) -> crate::tabs::SongId {
+        if let Some(target) = self.blank_tab_candidate() {
+            if self.store.active() == Some(target) || self.switch_tab(target) {
+                self.fill_blank_tab(target, song);
+                return target;
+            }
+        }
+        self.open_tab(Document::with_song(song))
+    }
+
+    /// 第一个「没动过的空白标签」。台前那份不在槽里（读 `self.doc`），
+    /// 所以第二条循环天然跳过它。
+    fn blank_tab_candidate(&self) -> Option<crate::tabs::SongId> {
+        let active = self.store.active();
+        if active.is_some() && self.doc.is_untouched_blank() {
+            return active;
+        }
+        self.store
+            .order()
+            .iter()
+            .copied()
+            .find(|&id| {
+                self.store
+                    .parked_doc(id)
+                    .is_some_and(|doc| doc.is_untouched_blank())
+            })
+    }
+
+    /// 把新歌写进台前那一格并复用它。收尾和 [`Self::open_tab_at`] 开出来的新标签一致：
+    /// 换歌（`replace_song` 会推进 `rev`、清选区和历史）、换新缓存身份、界面状态回出厂
+    /// （视口 / 播放头 / 区间归零）、停播重挂音频、关掉前台窗与右键菜单。
+    ///
+    /// 刻意**不动参考音频**：先挂参考音再导 MIDI 是常见顺序，复用空白格不该把它一起丢掉。
+    fn fill_blank_tab(&mut self, id: crate::tabs::SongId, song: nbs_core::model::Song) {
+        self.doc.replace_song(song);
+        self.song_backup_path = None;
+        self.store.set_backup_path(id, None);
+        self.reissue_session();
+        self.clear_tab_transients();
+        self.invalidate_derived_caches();
+        let ui = crate::tabs::TabUi::default();
+        self.apply_tab_ui(ui);
+        self.prepare_audio();
+        self.apply_audio_prefs();
+        self.sync_loop_params();
+        self.sync_section_stop();
+        self.window = None;
+        self.window_prev = None;
+        self.context_menu = None;
+        self.piano_scroll_delay = 0.0;
+        self.sb_sel = 0;
+    }
+
     /// 关掉一个标签：状态搬移（原版 `close_song.gml` 的后半段）。
     ///
     /// 保存确认、备份文件删除都不在这里——那是调用方（`Command::CloseTab`
@@ -2208,8 +2259,7 @@ impl EditorState {
 
     /// 最后一个标签关掉后补一首空曲（原版 `close_song.gml:27-29`：表空了就
     /// `new_song()`）。闸门是 `!nonew || noconfirm`：Ctrl+W / 菜单关标签（`close_song(sid)`）
-    /// 和退出流程（`close_song(i, 1, 1)`）都成立，只有欢迎窗和启动文件那条
-    /// 「替换第 1 个标签」的路（`close_song(0, 1)`）不补——那条路紧接着就载入新歌。
+    /// 和退出流程（`close_song(i, 1, 1)`）都成立。
     /// [`crate::tabs::SongStore::close`] 已经换上一首空曲在台前（不在表里，
     /// `active_tab()` 是 `None`），这里把它搬进槽位表、台上再放一首。
     pub fn refill_tab_after_last_close(&mut self) -> Option<crate::tabs::SongId> {
@@ -3677,7 +3727,7 @@ mod tests {
         let _prefs = crate::isolate_prefs();
         let mut st = EditorState::for_test();
         let a = st.active_tab().unwrap();
-        // 台前是开机那首演示曲，给它一枚好认的标记，下面用它认「台上摆的是哪一首」。
+        // 台前是开机那格空白工作区，先落一枚好认的音符，下面用它认「台上摆的是哪一首」。
         st.doc.place_note(40, 7, Note::new(0, 45));
         st.current = Note::new(1, 40);
         let b = {
@@ -3915,6 +3965,22 @@ mod tests {
             "状态栏要说清回落了：{m:?}"
         );
         assert!(m.contains("不存在的输出设备"), "要说清是哪台不在了：{m:?}");
+    }
+
+    /// 端口自加（2026-12-13 拍板）：开机是**一格没动过的空白工作区**，不再是演示曲——
+    /// 只有这一格，且它天然满足 `park_song` 的复用判据，之后开档 / 导入直接填它。
+    #[test]
+    fn startup_opens_one_untouched_blank_tab() {
+        let _prefs = crate::isolate_prefs();
+        let st = EditorState::new();
+        assert_eq!(st.store.len(), 1, "开机只有一格标签");
+        assert_eq!(st.store.order(), &[st.active_tab().unwrap()]);
+        assert_eq!(st.doc.song.total_blocks, 0, "开机不该有音符");
+        assert!(st.doc.song.filename.is_none(), "开机那一格还没落过盘");
+        assert!(
+            st.doc.is_untouched_blank(),
+            "开机那一格要算「没动过的空白」，否则导入会另开标签"
+        );
     }
 
     /// 端口自加 #94：点名的设备拿不到 → 当场回落系统默认，落盘的选择必须跟着变空，

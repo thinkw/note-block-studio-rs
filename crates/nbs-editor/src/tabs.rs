@@ -306,7 +306,8 @@ impl SongStore {
     /// 落在被关标签后面那一首，关的是最后一个就退到新的最后一个。表被关空了
     /// 就把 `stage` 换成一首空曲并返回 `active: None`，由调用方决定补不补标签
     /// （原版交互路径 `close_song(sid)` 和退出路径 `close_song(i, 1, 1)` 的
-    /// `!nonew || noconfirm` 都成立；只有欢迎窗替换首标签的 `close_song(0, 1)` 不补）。
+    /// `!nonew || noconfirm` 都成立；只有欢迎窗替换首标签的 `close_song(0, 1)` 不补——
+    /// 那条路 2026-12-13 起端口已经没有了，空白格改由 `EditorState::park_song` 复用）。
     /// id 不存在时不动任何状态。
     pub fn close(&mut self, id: SongId, stage: &mut Document) -> Closed {
         let Some(idx) = self.index_of(id) else {

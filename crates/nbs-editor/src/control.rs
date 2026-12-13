@@ -6112,6 +6112,8 @@ mod tests {
         let _prefs = crate::isolate_prefs();
         let mut h = Harness::new();
         h.empty_song();
+        // 开机那格只有一个层，这条要往层 2 写，自己补齐。
+        h.ensure_layers(3);
         assert!(h
             .run(&Op::SetNotes {
                 cells: vec![cell(0, 0, 1, 36), cell(40, 0, 1, 40), cell(80, 1, 2, 44)],

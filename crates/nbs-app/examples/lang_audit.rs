@@ -196,7 +196,7 @@ fn skip_set(state: &EditorState) -> HashSet<String> {
 }
 
 fn state_with(lang: u8, window: Option<WindowKind>) -> EditorState {
-    // 语言先钉好再构造：演示曲的说明是构造时按当前语言定型的。
+    // 语言先钉好再构造：开机那趟写进状态栏的提示是构造时按当前语言定型的。
     nbs_editor::set_language(lang);
     let mut state = EditorState::new();
     // show()/dispatch 每帧按 state.prefs.language 同步全局，这里也钉成待测语言。
