@@ -46,15 +46,22 @@ pub fn bar_thickness() -> f32 {
 
 #[derive(Clone, Debug)]
 pub struct Viewport {
-    /// 左上角可见 tick（原版 `starta`）。
+    /// 左上角可见 tick（原版 `starta`）。画布真实的横向位置是 [`Self::view_tick`]。
     pub start_tick: u32,
+    /// 横向亚格偏移 ∈ `[0,1)`，单位是**格**而不是像素 —— 换缩放档不会漂，
+    /// 绘制时统一乘 [`Self::cell`]。写入只走 [`Self::set_view_tick`]。
+    pub sub_tick: f32,
     /// 左上角可见 layer（原版 `startb`）。
     pub start_layer: u32,
+    /// 纵向亚格偏移，同 [`Self::sub_tick`]。原版没有这一项（`startb` 也是整数），
+    /// 端口加它是为了让触控板慢滑 / 中键拖动不被取整吞掉 —— 见 `grid::scroll_bars`。
+    pub sub_layer: f32,
     /// 网格区域左上角（屏幕坐标），每帧由布局计算。
     pub origin: Pos2,
     /// 网格区域尺寸。
     pub size: Vec2,
-    /// 播放跟随时的亚 tick 平滑偏移（原版 `note_offset`）。
+    /// 播放跟随时的亚 tick 平滑偏移（原版 `note_offset`），单位像素。
+    /// 与 `sub_tick` 是两回事：这一项归播放跟随，滚动通路绝不写它。
     pub note_offset: f32,
     /// 网格缩放倍率：原版 `window_scale` 相对系统 DPI 的比值（出厂恒 1）。
     /// 只作用于画布（格距、标尺带、图层面板），chrome 不缩放。
@@ -65,7 +72,9 @@ impl Default for Viewport {
     fn default() -> Self {
         Self {
             start_tick: 0,
+            sub_tick: 0.0,
             start_layer: 0,
+            sub_layer: 0.0,
             origin: Pos2::ZERO,
             size: egui::vec2(800.0, 400.0),
             note_offset: 0.0,
@@ -86,6 +95,44 @@ impl Viewport {
         self.scale
     }
 
+    /// 画布真实的横向位置（刻，含亚刻）：`start_tick + sub_tick`。
+    pub fn view_tick(&self) -> f64 {
+        self.start_tick as f64 + self.sub_tick as f64
+    }
+
+    /// 画布真实的纵向位置（层，含亚层）。
+    pub fn view_layer(&self) -> f64 {
+        self.start_layer as f64 + self.sub_layer as f64
+    }
+
+    /// 写横向位置的**唯一**入口：把连续格坐标拆成「整数起点 + 亚格」。
+    ///
+    /// 取 `floor` 而不是 `trunc`，往回滚才会从 `0.3` 收到 `0` 而不是跳到 `1`；
+    /// 传整数进来就等于清掉亚格 —— 「定位」语义的写入（跳区间、Home/End/PageUp、
+    /// 撤销定位、播放跟随、拖滑块）都传整数，只有滚动和中键拖动传连续值。
+    pub fn set_view_tick(&mut self, v: f64) {
+        if v <= 0.0 {
+            self.start_tick = 0;
+            self.sub_tick = 0.0;
+            return;
+        }
+        let whole = v.floor();
+        self.start_tick = whole.max(0.0) as u32;
+        self.sub_tick = (v - whole) as f32;
+    }
+
+    /// 写纵向位置的唯一入口，同 [`Self::set_view_tick`]。
+    pub fn set_view_layer(&mut self, v: f64) {
+        if v <= 0.0 {
+            self.start_layer = 0;
+            self.sub_layer = 0.0;
+            return;
+        }
+        let whole = v.floor();
+        self.start_layer = whole.max(0.0) as u32;
+        self.sub_layer = (v - whole) as f32;
+    }
+
     /// 可见列数（多算 1 列给平滑滚动留余量）。
     pub fn columns(&self) -> u32 {
         (self.size.x / self.cell()).ceil() as u32 + 1
@@ -96,20 +143,26 @@ impl Viewport {
     }
 
     pub fn tick_x(&self, tick: i64) -> f32 {
-        self.origin.x + (tick - self.start_tick as i64) as f32 * self.cell() - self.note_offset
+        let c = self.cell();
+        self.origin.x + (tick - self.start_tick as i64) as f32 * c - self.sub_tick * c
+            - self.note_offset
     }
 
     pub fn layer_y(&self, layer: i64) -> f32 {
-        self.origin.y + (layer - self.start_layer as i64) as f32 * self.cell()
+        let c = self.cell();
+        self.origin.y + (layer - self.start_layer as i64) as f32 * c - self.sub_layer * c
     }
 
+    /// 屏幕 x → 刻号。必须先加完亚格再 `floor`，否则半格偏移会让整列错一位。
     pub fn x_tick(&self, x: f32) -> i64 {
-        self.start_tick as i64
-            + ((x + self.note_offset - self.origin.x) / self.cell()).floor() as i64
+        let c = self.cell() as f64;
+        (self.view_tick() + ((x as f64 + self.note_offset as f64 - self.origin.x as f64) / c)).floor()
+            as i64
     }
 
     pub fn y_layer(&self, y: f32) -> i64 {
-        self.start_layer as i64 + ((y - self.origin.y) / self.cell()).floor() as i64
+        let c = self.cell() as f64;
+        (self.view_layer() + ((y as f64 - self.origin.y as f64) / c)).floor() as i64
     }
 
     /// 屏幕坐标 → 绝对格坐标，超出网格返回 None。
@@ -176,32 +229,44 @@ impl Viewport {
             };
             next.max(0) as u32
         };
-        self.start_tick = fit(self.start_tick, tick0, tick1, cols);
-        self.start_layer = fit(self.start_layer, layer0, layer1, rows);
+        let nt = fit(self.start_tick, tick0, tick1, cols);
+        let nl = fit(self.start_layer, layer0, layer1, rows);
+        // 「定位」语义：真把视口推走了才清亚格。范围全在视野里时一动不动，
+        // 这时清亚格等于让画布凭空跳半格。
+        if nt != self.start_tick {
+            self.set_view_tick(nt as f64);
+        }
+        if nl != self.start_layer {
+            self.set_view_layer(nl as f64);
+        }
         before != (self.start_tick, self.start_layer)
     }
 
     /// 播放头滚动跟随，对应原版 `marker_pagebypage` 的三档
     /// （`control_draw.gml:1090-1106` + `:375`）。
     /// `backward` 就是原版的 `forward = -1`（按住 ← 或快退按钮）。
+    ///
+    /// 跟随属于「定位」语义：每次推整数起点都把 `sub_tick` 归零（亚层不受影响，
+    /// 纵向滚动照样保留）。所以播放中横向滚出的那半格活不过下一帧 —— 这和改之前
+    /// 一致（旧代码同样每帧重写整数起点），本轮没有动播放手感。
     pub fn follow_marker(&mut self, marker: f64, mode: u8, backward: bool) {
         // 原版用的是 `totalcols`（完整可见的列数）；`columns()` 为平滑滚动多算了 1 列，
         // 用它翻页会晚一列触发、居中也会偏一列。
         let cols = (self.size.x / self.cell()).floor().max(1.0) as f64;
         let m = marker.max(0.0);
         if mode == 1 {
-            let start = self.start_tick as f64;
+            let start = self.view_tick();
             // 按页：只有播放头跑出可视页才翻页，翻完播放头落在第 2 列（`starta = marker_pos - 1`）。
             if m.floor() >= start + cols - 1.0 {
-                self.start_tick = (m - 1.0).max(0.0) as u32;
+                self.set_view_tick((m - 1.0).max(0.0).floor());
             } else if m.floor() < start + 1.0 && backward {
                 // 原版 1098 行：往回翻页只在按住 ← / 快进快退的「退」那一侧时才发生。
-                self.start_tick = (m.floor() - cols + 1.0).max(0.0) as u32;
+                self.set_view_tick((m.floor() - cols + 1.0).max(0.0));
             }
             self.note_offset = 0.0;
         } else {
             let target = (m - (cols / 2.0).ceil()).max(0.0);
-            self.start_tick = target.floor() as u32;
+            self.set_view_tick(target.floor());
             // 原版 `note_offset` 只在按帧（=2）时才有亚刻位移；按刻（=0）整刻对齐。
             // 刻意偏离：原版 `control_draw.gml:307` 外面还套了一层 `floor(...)`，位移只到整
             // 逻辑像素（画布再整体缩放到屏幕）；这里保留小数，播放头才能按帧连续走。代价是
@@ -259,6 +324,55 @@ mod tests {
         assert_eq!(song.notes_in_view(t0, t1, l0, l1).len() <= 22 * 12, true);
     }
 
+    /// 亚格：写入取 `floor`、负方向落回 0、正反换算两边都对得上。
+    /// 断言里的落点是半格偏移后的真实边界（`origin` 那个像素已经是第 12 列的第二半）。
+    #[test]
+    fn sub_cells_split_and_rejoin_without_drift() {
+        let mut v = Viewport::default();
+        v.origin = Pos2::new(100.0, 60.0);
+        v.size = egui::vec2(640.0, 320.0);
+
+        v.set_view_tick(12.5);
+        assert_eq!((v.start_tick, v.sub_tick), (12, 0.5));
+        assert!((v.view_tick() - 12.5).abs() < 1e-6);
+        // 第 12 列的左边缘被亚格推到 origin 左边半格（100 − 16 = 84）。
+        assert!((v.tick_x(12) - 84.0).abs() < 0.01);
+        assert_eq!(v.x_tick(83.9), 11, "84 之前还是上一列");
+        assert_eq!(v.x_tick(84.0), 12, "恰好压在列边界上算这一列");
+        assert_eq!(v.x_tick(100.0), 12, "origin 落在这列的第二半");
+        assert_eq!(v.x_tick(115.9), 12);
+        assert_eq!(v.x_tick(116.0), 13);
+
+        // 传整数就等于清亚格（所有「定位」语义的写入靠这一点）。
+        v.set_view_tick(30.0);
+        assert_eq!((v.start_tick, v.sub_tick), (30, 0.0));
+        // 往回滚过原点：0.3 → 落回 0，不许跳到 1。
+        v.set_view_tick(0.3);
+        assert_eq!((v.start_tick, v.sub_tick), (0, 0.3));
+        v.set_view_tick(-0.2);
+        assert_eq!((v.start_tick, v.sub_tick), (0, 0.0));
+
+        // 层方向同形：第 4 层顶边被推到 52。
+        v.set_view_layer(4.25);
+        assert_eq!((v.start_layer, v.sub_layer), (4, 0.25));
+        assert!((v.layer_y(4) - 52.0).abs() < 0.01);
+        assert_eq!(v.y_layer(51.9), 3);
+        assert_eq!(v.y_layer(52.0), 4);
+    }
+
+    /// 亚格存的是「格」而不是像素：换缩放档时它自动跟着格距走，不需要换算。
+    #[test]
+    fn sub_cells_follow_the_cell_size_not_the_pixel_count() {
+        let mut v = Viewport::default();
+        v.origin = Pos2::ZERO;
+        v.set_view_tick(0.5);
+        assert!((v.tick_x(0) + 16.0).abs() < 0.01, "100% 档半格 = 16px");
+        v.scale = 2.0;
+        assert!((v.tick_x(0) + 32.0).abs() < 0.01, "200% 档半格 = 32px");
+        assert_eq!(v.x_tick(-32.0), 0);
+        assert_eq!(v.x_tick(-33.0), -1);
+    }
+
     /// 原版 `marker_pagebypage` 的三档必须互相有真实差别。
     #[test]
     fn follow_marker_has_three_modes() {
@@ -279,6 +393,18 @@ mod tests {
         v.start_tick = 0;
         v.follow_marker(24.5, 2, false);
         assert_eq!((v.start_tick, v.note_offset), (14, 16.0), "按帧：居中且带半刻位移");
+
+        // 跟随是「定位」语义：写整数起点的那一帧必须把亚刻归零，否则两处亚刻相加双计。
+        v.start_tick = 0;
+        v.sub_tick = 0.5;
+        v.follow_marker(24.5, 2, false);
+        assert_eq!(v.sub_tick, 0.0, "居中跟随每帧重写起点，亚刻该归零");
+        // 按页档在页内根本不重写 → 播放中滚出的那半格留在原处。
+        v.start_tick = 0;
+        v.sub_tick = 0.5;
+        v.note_offset = 0.0;
+        v.follow_marker(10.0, 1, false);
+        assert_eq!((v.start_tick, v.sub_tick), (0, 0.5), "没翻页就不碰视口");
     }
 
     /// 撤销定位（端口自加）：看得见绝不动，看不见只推到刚好露出，范围比视野宽才左上对齐。
@@ -296,11 +422,20 @@ mod tests {
         v.note_offset = 7.0;
         v.start_tick = 100;
         v.start_layer = 5;
+        v.sub_tick = 0.5;
+        v.sub_layer = 0.5;
         assert!(!v.reveal_range(105, 6, 108, 8), "全在视野里还推视口");
         assert_eq!((v.start_tick, v.start_layer), (100, 5));
         assert_eq!(v.note_offset, 7.0, "定位不碰亚刻偏移");
+        assert_eq!(
+            (v.sub_tick, v.sub_layer),
+            (0.5, 0.5),
+            "没推动视口就不该顺手清亚格（那会让画布凭空跳半格）"
+        );
 
         assert!(v.reveal_range(40, 6, 45, 8), "左侧看不见要往前推");
+        assert_eq!(v.sub_tick, 0.0, "推走的那一轴清亚格（定位语义）");
+        assert_eq!(v.sub_layer, 0.5, "没动的那一轴保留亚层");
         assert_eq!(
             (v.start_tick, v.start_layer),
             (40, 5),

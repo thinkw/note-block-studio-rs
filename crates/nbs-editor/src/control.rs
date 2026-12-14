@@ -1995,8 +1995,9 @@ fn apply_replacement(state: &mut EditorState, song: Song) {
     state.song_backup_path = None;
     state.reissue_session();
     state.prepare_audio();
-    state.viewport.start_tick = 0;
-    state.viewport.start_layer = 0;
+    // 换曲 = 视口回到左上角，属「定位」语义 → 连亚格一起归零。
+    state.viewport.set_view_tick(0.0);
+    state.viewport.set_view_layer(0.0);
     state.set_marker(0.0);
     state.clear_section();
 }

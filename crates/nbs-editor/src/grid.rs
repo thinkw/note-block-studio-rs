@@ -114,9 +114,14 @@ pub fn show_grid(state: &mut EditorState, ui: &mut Ui, area: Rect) {
     state.viewport.size = grid_rect.size();
     let (enda, layer_count) = (state.doc.song.enda, state.doc.song.layer_count());
     let max_start = enda.max(64);
-    state.viewport.start_tick = state.viewport.start_tick.min(max_start);
+    // 连亚格一起夹：真位置 = 整数起点 + 亚格，只夹整数的话末端会多出半格滚不动。
+    state
+        .viewport
+        .set_view_tick(state.viewport.view_tick().min(max_start as f64));
     let max_lstart = layer_count.saturating_sub(1).max(8);
-    state.viewport.start_layer = state.viewport.start_layer.min(max_lstart);
+    state
+        .viewport
+        .set_view_layer(state.viewport.view_layer().min(max_lstart as f64));
 
     // 占住整块区域，避免 egui 布局把它分配给别的 widget。
     let _response = ui.allocate_rect(area, Sense::click_and_drag());
@@ -403,10 +408,12 @@ fn player_dragbar(
 // ---------------------------------------------------------------- 输入处理
 
 /// 原版标尺/播放头共用的取列式：`starta + (mouse_x - (x1 + 2)) / 32`
-/// （`control_draw.gml:171/175/177/1103/1113`）。不带 `note_offset` —— 那一项只在
-/// 播放跟随到「按帧」时才非零，而这一整段命中判定要求停播（`:124`）。
+/// （`control_draw.gml:171/175/177/1103/1113`）。
+/// 必须带上 `sub_tick`，否则视口停在半格时点标尺第 N 节会落到第 N−1 节 —— 这是命中判定，
+/// 不是观感问题。`note_offset` 那一项仍然不带：这一整段命中判定要求停播
+/// （`control_draw.gml:124`），而亚格没有这个前提。
 fn ruler_tick(vp: &Viewport, x: f32) -> f64 {
-    vp.start_tick as f64 + (x - vp.origin.x) as f64 / vp.cell() as f64
+    vp.view_tick() + (x - vp.origin.x) as f64 / vp.cell() as f64
 }
 
 /// 播放头所在的原始横坐标（逻辑像素，可能带小数）：`starta + (marker_pos - starta) * 32`
@@ -614,40 +621,31 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
     // 一轮滚动只在开头定一次性质：指针是静止的，画面却跟着滚，不钉住的话滚到音符
     // 底下那一帧就会改道去调那颗音符（本机实测：快甩中途撞上音符 → 平移立刻停、
     // 剩下的动量全变成 ±1/帧 的音符参数）。
-    if !blocked
-        && pointer_in_grid
-        && !input.ctrl
-        && (input.scroll != Vec2::ZERO || input.scroll_fine != Vec2::ZERO)
-    {
+    //
+    // 只认带事件的帧：egui 的漏桶在抬手后还会放十几帧（本机实测尾巴 154.6 / 227.4 /
+    // 246.3 ms），读它等于自己实现一遍惯性 —— 那条路线 2026-12-14 已整条作废，松手即停。
+    if !blocked && pointer_in_grid && !input.ctrl && input.scroll != Vec2::ZERO {
         let gesture = scroll_gesture(state, input, hover);
-        // 带事件的帧：raw 是本帧到达的滚轮量（点数），三种改属性的分支只在这里发，
-        // 免得 egui 漏桶的尾巴把一次滚轮放大成每帧一步。
-        if input.scroll != Vec2::ZERO {
-            let delta = input.scroll.y + input.scroll.x;
-            let d = if delta > 0.0 { 1 } else { -1 };
-            match gesture.action {
-                // 原版条件 `exist && changepitch`：停在音符上且开了「滚轮改音符属性」才改那颗音。
-                // 播放中额外禁掉：原版 `:211` 的 `playing = 0` 总闸只冻住 sela/selb 的刷新，
-                // `:276` 的 `selbx = starta + sela` 却照用自动平移后的 starta，于是滚轮改的是
-                // 「鼠标上一次指过的那一列」而非指针底下那颗 —— 端口按指针算，改到的确实是
-                // 指针下那颗，但播放中滚轮本来就只该平移视口，碰音符是误伤。
-                ScrollAction::Note(t, l) => state.emit(Command::WheelOnNote {
-                    tick: t as u32,
-                    layer: l as u32,
-                    delta: d,
-                    shift: input.shift,
-                }),
-                // 原版 `mousewheel = 1`：滚轮换音色，此时滚轮不再平移视口。
-                ScrollAction::Instrument => state.emit(Command::WheelInstrument(d)),
-                ScrollAction::Key => state.emit(Command::WheelKey(d)),
-                ScrollAction::Pan => {
-                    scroll_bars(state, input, state.viewport.cell(), BarAxis::Both)
-                }
-            }
-        } else if gesture.touch && gesture.action == ScrollAction::Pan {
-            // 触控板那一轮的尾巴（手指已抬起、漏桶还在放）：继续平移，这就是惯性的来源。
-            // 鼠标滚轮不走这里 —— 否则一格会变成 1.25 格、还拖 200ms 才停。
-            scroll_bars(state, input, state.viewport.cell(), BarAxis::Both);
+        // raw 是本帧到达的滚轮量（像素），三种改属性的分支只在这里发，
+        // 免得一次滚轮被放大成每帧一步。
+        let delta = input.scroll.y + input.scroll.x;
+        let d = if delta > 0.0 { 1 } else { -1 };
+        match gesture.action {
+            // 原版条件 `exist && changepitch`：停在音符上且开了「滚轮改音符属性」才改那颗音。
+            // 播放中额外禁掉：原版 `:211` 的 `playing = 0` 总闸只冻住 sela/selb 的刷新，
+            // `:276` 的 `selbx = starta + sela` 却照用自动平移后的 starta，于是滚轮改的是
+            // 「鼠标上一次指过的那一列」而非指针底下那颗 —— 端口按指针算，改到的确实是
+            // 指针下那颗，但播放中滚轮本来就只该平移视口，碰音符是误伤。
+            ScrollAction::Note(t, l) => state.emit(Command::WheelOnNote {
+                tick: t as u32,
+                layer: l as u32,
+                delta: d,
+                shift: input.shift,
+            }),
+            // 原版 `mousewheel = 1`：滚轮换音色，此时滚轮不再平移视口。
+            ScrollAction::Instrument => state.emit(Command::WheelInstrument(d)),
+            ScrollAction::Key => state.emit(Command::WheelKey(d)),
+            ScrollAction::Pan => scroll_bars(state, input, state.viewport.cell(), BarAxis::Both),
         }
     }
 
@@ -692,8 +690,8 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
         // 中键单击 = 吸管；中键拖动 = 平移画布。松开时按位移判定。
         state.interaction.mode = DragMode::PanView {
             start: input.pointer.unwrap_or(pos2(0.0, 0.0)),
-            start_tick: state.viewport.start_tick,
-            start_layer: state.viewport.start_layer,
+            start_tick: state.viewport.view_tick(),
+            start_layer: state.viewport.view_layer(),
         };
         state.interaction.pressed_pos = input.pointer;
         state.interaction.pressed_cell = Some((t, l));
@@ -743,10 +741,14 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
         } => {
             if let Some(pos) = input.pointer {
                 let c = state.viewport.cell();
-                state.viewport.start_tick =
-                    (start_tick as f64 - (pos.x - start.x) as f64 / c as f64).max(0.0) as u32;
-                state.viewport.start_layer =
-                    (start_layer as f64 - (pos.y - start.y) as f64 / c as f64).max(0.0) as u32;
+                // 按下记的是含亚格的真实位置，这里也就写回含亚格的位置：
+                // 拖多少像素走多少像素，松手不会回弹到整格。
+                state
+                    .viewport
+                    .set_view_tick(start_tick - (pos.x - start.x) as f64 / c as f64);
+                state
+                    .viewport
+                    .set_view_layer(start_layer - (pos.y - start.y) as f64 / c as f64);
             }
             state.interaction.cursor = CursorIcon::Grabbing;
         }
@@ -796,6 +798,7 @@ fn edge_scroll(state: &mut EditorState, input: &InputSnapshot, rect: Rect) {
     let iy = e.y.trunc() as i64;
     let mut moved_x = 0i64;
     let mut moved_y = 0i64;
+    // 边缘自动滚动是「位移」语义：余量本来就在 `e` 里，亚格原样保留（不套 setter）。
     if ix != 0 {
         let before = state.viewport.start_tick as i64;
         state.viewport.start_tick = (before + ix).max(0) as u32;
@@ -1034,12 +1037,13 @@ enum BarAxis {
 }
 
 /// 一轮连续滚动的间隔上限（秒）：超过这么久没看到滚动就当作新一轮、重新定性。
-/// 本机实测 egui 漏桶的尾巴最长约 200ms，取 250ms 既能盖住整条尾巴，又不会把两轮粘成一条。
+/// 本机实测一笔触控板里相邻两帧最多隔 330ms 左右（p50 12ms / p90 330ms），
+/// 取 250ms 既能盖住快甩中途的停顿，又不会把两轮粘成一条。
 const SCROLL_STREAM_GAP: f64 = 0.25;
 
-/// 取本轮滚动的性质（触控板 / 鼠标）和动作（平移 / 改音符 / 换音色 / 换键）。
-/// 一轮的第一帧决定动作，之后同轮的帧沿用；来源判据只往「触控板」方向改判，
-/// 因为开头那一帧可能刚好落在整数格上。
+/// 取本轮滚动的动作（平移 / 改音符 / 换音色 / 换键）。
+/// 一轮的第一帧决定动作，之后同轮的帧沿用 —— 指针不动、画面在动，
+/// 每帧重判会让快甩中途撞上音符时改道去调那颗音符。
 fn scroll_gesture(
     state: &mut EditorState,
     input: &InputSnapshot,
@@ -1051,7 +1055,6 @@ fn scroll_gesture(
         .filter(|g| input.time - g.seen_at <= SCROLL_STREAM_GAP)
     {
         g.seen_at = input.time;
-        g.touch |= input.wheel_trackpad;
         state.interaction.scroll_gesture = Some(g);
         return g;
     }
@@ -1070,13 +1073,22 @@ fn scroll_gesture(
         ScrollAction::Pan
     };
     let g = ScrollGesture {
-        touch: input.wheel_trackpad,
         action,
         seen_at: input.time,
     };
     state.interaction.scroll_gesture = Some(g);
     g
 }
+
+/// Windows 一格滚轮在 egui 里折成多少像素：`Options::line_scroll_speed` 的原生默认值
+/// （`egui-0.31.1/src/memory/mod.rs:312`；`Line` 单位的 delta 先乘它才进 `raw_scroll_delta`）。
+/// 本应用从没改过这个设置，所以这里照抄；量法是 `InputSnapshot::read` 那条链上
+/// raw ÷ 格数 恒 40（本机 728 帧实测）。
+const NOTCH_PX: f32 = 40.0;
+/// 「这一笔算整格」的容差。winit 给鼠标的是 120 的整数倍折算的整格，落进 f32 只剩
+/// 表示误差（本机最脏的一格是 1.008 那一档）；触控板的碎格（0.22、0.8 这种）离整数
+/// 远得多，不会被这条误伤。
+const NOTCH_TOLERANCE: f32 = 0.011;
 
 /// 滚轮 / 触控板平移视口，三件事都在这一个函数里（#93.2 / #93.3 / #93.4）：
 /// - **两轴各走各的条**：横向双指滑只动横向条，斜着滑两条一起动。原版
@@ -1088,68 +1100,45 @@ fn scroll_gesture(
 ///   （向下滚 = 值增大，`draw_scrollbar.gml:24`），触控板段同样是 `start -= delta / 32`。
 ///   原来直接把 delta 加到 `start` 上，竖向就是反的。
 /// - **夹到原版的 `enda` / `endb`**。若当前值已经越界（别的通路先推过去的），
-///   只许往回收、不许再往外推，免得一个滚轮格把视口猛拽回去。
+///   只许往回收、不许再往外推，免得一个滚轮格把视口猛拽回去。上限是整数格，
+///   所以顶到边界时亚格一起归零，反向不会先吐一段超程。
+/// - **步长看「这一笔是几格」，不看设备型号**：整格走档位（滚轮语义），碎格按像素 1:1
+///   （触控板语义）。之前用 `smooth_scroll_delta` 非零来判触控板是错的 —— 那层漏桶对鼠标
+///   滚轮同样生效，于是 `mousewheel_scroll_speed` 对真实鼠标从未生效过。
 fn scroll_bars(state: &mut EditorState, input: &InputSnapshot, cell: f32, axis: BarAxis) {
-    let wheel = input.scroll;
-    let fine = input.scroll_fine;
+    let src = input.scroll;
     let speed = state.prefs.mousewheel_scroll_speed.clamp(1, 10) as f32;
-    // egui 只把「Point 型、单事件不足 8px」的滚动填进 `smooth_scroll_delta`，
-    // 所以它非零就是触控板细滑（像素），否则是鼠标滚轮（整格）。
-    let (touch, src) = if fine == Vec2::ZERO {
-        (false, wheel)
-    } else {
-        (true, fine)
-    };
     if src == Vec2::ZERO {
         return;
     }
-    // 触控板按原版的 `delta / 32` 换算成槽（这里的 32 就是当前格距），滚轮一格走
-    // `wheel_speed` 个槽。
     let step = |d: f32| -> f32 {
-        if d == 0.0 {
-            0.0
-        } else if touch {
-            -d / cell.max(1.0)
+        let notches = d.abs() / NOTCH_PX;
+        let whole = notches.round();
+        if whole >= 1.0 && (notches - whole).abs() < NOTCH_TOLERANCE {
+            // 一帧到几格就走几格：按符号取一并会把快速滚动的近三成行程丢掉
+            //（本机 388 帧滚轮里 51 帧 >1 格，占格数 29.6%）。
+            -d.signum() * whole * speed
         } else {
-            -d.signum() * speed
+            // 碎格：原版的 `delta / 32`，这里 32 就是当前格距 → 一屏幕像素对一屏幕像素。
+            -d / cell.max(1.0)
         }
     };
     let (hx, vy) = match axis {
-        // Shift + 滚轮让纵向那格去走横向条：端口既有约定，原版没有这一条。
-        BarAxis::Both if input.shift => (step(src.y), 0.0),
+        // Shift + 滚轮让纵向那一格去走横向条：端口既有约定，原版没有这一条。
+        // egui 已把带 shift 的那帧合成到 x 轴（`input_state/mod.rs:329-332`），所以取两轴之和，
+        // 不能只读 `src.y`（真流里它恒为 0，整条 shift 滚轮就废了）。
+        BarAxis::Both if input.shift => (step(src.x + src.y), 0.0),
         BarAxis::Both => (step(src.x), step(src.y)),
         BarAxis::Horizontal => (step(if src.x != 0.0 { src.x } else { src.y }), 0.0),
         BarAxis::Vertical => (0.0, step(if src.y != 0.0 { src.y } else { src.x })),
     };
-    // 触控板一次几个像素、连一格都凑不满：原版用浮点累加器
-    // `macos_scroll_temp_starta/b` 攒着，端口同样先攒后动，否则慢速滑动会被取整成 0。
-    let carry = &mut state.interaction.scroll_carry;
-    let drain = |c: &mut f32, d: f32| -> i64 {
-        *c += d;
-        let whole = c.trunc();
-        *c -= whole;
-        whole as i64
-    };
-    let (dx, dy) = (drain(&mut carry.x, hx), drain(&mut carry.y, vy));
-    let cur = (
-        state.viewport.start_tick as i64,
-        state.viewport.start_layer as i64,
-    );
+    let cur = (state.viewport.view_tick(), state.viewport.view_layer());
     let hi = (
-        (state.doc.song.enda as i64).max(cur.0),
-        (state.doc.song.endb as i64).max(cur.1),
+        (state.doc.song.enda as f64).max(cur.0),
+        (state.doc.song.endb as f64).max(cur.1),
     );
-    let got = (cur.0 + dx, cur.1 + dy);
-    let clamped = (got.0.max(0).min(hi.0), got.1.max(0).min(hi.1));
-    // 撞到边界就别再把小数攒着，否则反向时会先吐出一次超程。
-    if clamped.0 != got.0 {
-        carry.x = 0.0;
-    }
-    if clamped.1 != got.1 {
-        carry.y = 0.0;
-    }
-    state.viewport.start_tick = clamped.0 as u32;
-    state.viewport.start_layer = clamped.1 as u32;
+    state.viewport.set_view_tick((cur.0 + hx as f64).clamp(0.0, hi.0));
+    state.viewport.set_view_layer((cur.1 + vy as f64).clamp(0.0, hi.1));
 }
 
 fn handle_scrollbar_input(state: &mut EditorState, input: &InputSnapshot, hbar: Rect, vbar: Rect) {
@@ -1162,6 +1151,8 @@ fn handle_scrollbar_input(state: &mut EditorState, input: &InputSnapshot, hbar: 
     let (hm, hmax, ht) = h_geometry(state, hbar);
     let (vm, vmax, vt) = v_geometry(state, vbar);
 
+    // 拖/点滑块是「定位」语义：落整数槽、顺带清亚格。滑块自身的几何也不跟亚格
+    // （`h_geometry` / `v_geometry` 只读整数起点），两边口径一致。
     if input.primary_pressed {
         if hbar.contains(pos) {
             // 原版 `draw_scrollbar.gml:54`：按到哪根条就把 `sb_sel` 置成那条的号，之后
@@ -1173,7 +1164,7 @@ fn handle_scrollbar_input(state: &mut EditorState, input: &InputSnapshot, hbar: 
                 };
             } else {
                 let ratio = (pos.x - hbar.min.x) / hbar.width();
-                state.viewport.start_tick = bar_value(ratio, hm, hmax);
+                state.viewport.set_view_tick(bar_value(ratio, hm, hmax) as f64);
             }
         } else if vbar.contains(pos) {
             state.sb_sel = 1;
@@ -1183,7 +1174,7 @@ fn handle_scrollbar_input(state: &mut EditorState, input: &InputSnapshot, hbar: 
                 };
             } else {
                 let ratio = (pos.y - vbar.min.y) / vbar.height();
-                state.viewport.start_layer = bar_value(ratio, vm, vmax);
+                state.viewport.set_view_layer(bar_value(ratio, vm, vmax) as f64);
             }
         }
     }
@@ -1191,11 +1182,11 @@ fn handle_scrollbar_input(state: &mut EditorState, input: &InputSnapshot, hbar: 
         match state.interaction.mode.clone() {
             DragMode::DragScrollbarH { grab } => {
                 let ratio = (pos.x - grab - hbar.min.x) / hbar.width();
-                state.viewport.start_tick = bar_value(ratio, hm, hmax);
+                state.viewport.set_view_tick(bar_value(ratio, hm, hmax) as f64);
             }
             DragMode::DragScrollbarV { grab } => {
                 let ratio = (pos.y - grab - vbar.min.y) / vbar.height();
-                state.viewport.start_layer = bar_value(ratio, vm, vmax);
+                state.viewport.set_view_layer(bar_value(ratio, vm, vmax) as f64);
             }
             _ => {}
         }
@@ -2175,7 +2166,8 @@ fn draw_context_menu(state: &mut EditorState, ui: &Ui) {
                         exists && state.section_start <= enda,
                     ) {
                         // 原版 `starta = section_start`（菜单项本身不管上下页，只管夹进 [0, enda]）。
-                        state.viewport.start_tick = tick(state.section_start).min(enda as u32);
+                        state.viewport
+                            .set_view_tick(tick(state.section_start).min(enda as u32) as f64);
                         close = true;
                     }
                     if item_on(
@@ -2183,7 +2175,9 @@ fn draw_context_menu(state: &mut EditorState, ui: &Ui) {
                         tr("Jump to ending of section", "跳到区间结束"),
                         exists && state.section_end <= enda,
                     ) {
-                        state.viewport.start_tick = tick(state.section_end - 1).min(enda as u32);
+                        state.viewport.set_view_tick(
+                            tick(state.section_end - 1).min(enda as u32) as f64,
+                        );
                         close = true;
                     }
                     ui.separator();
@@ -2341,49 +2335,46 @@ mod tests {
         assert!((player_seconds_at(&bad, 10.0, 4.0) - (0.2 + 2.0 / 0.25)).abs() < 1e-9);
     }
 
-    /// 一帧滚轮（整格）：`scroll_fine` 为零 ⇒ 按鼠标滚轮处理。
+    /// 一帧鼠标滚轮：**入参是格数**，翻成 egui 真流的像素量（一格 = `NOTCH_PX` = 40）。
+    /// 旧写法直接把 1.0 当一帧的 raw 传进来，和 Windows 实际给的 40 像素不符，
+    /// 于是整格/碎格这条分叉在测试里从没走对过（真机上鼠标会被判成触控板）。
     fn wheel(x: f32, y: f32) -> InputSnapshot {
         InputSnapshot {
-            scroll: Vec2::new(x, y),
+            scroll: Vec2::new(x, y) * NOTCH_PX,
             ..Default::default()
         }
     }
 
-    /// Shift + 滚轮（只有纵向分量）。
+    /// Shift + 滚轮：egui 在写进 `raw_scroll_delta` 之前就把纵向分量合成到 x 轴
+    /// （`input_state/mod.rs:329-332`），所以真流里 y 恒为 0，测试也得照这个形状造。
     fn wheel_shift(y: f32) -> InputSnapshot {
         InputSnapshot {
-            scroll: Vec2::new(0.0, y),
+            scroll: Vec2::new(y * NOTCH_PX, 0.0),
             shift: true,
             ..Default::default()
         }
     }
 
-    /// 一帧触控板（像素）：egui 会同时填 `raw` 和 `smooth`，这里按同样的值给两轴。
-    /// 注意真实比例是漏桶的 ≈32%（本机实测 raw 40 时 fine ≈ 12.8），这里取 1:1 只是为了
-    /// 让断言好读；来源判据 `wheel_trackpad` 必须给真，否则和 Windows 上的实际流不符。
+    /// 一帧触控板：入参就是像素（碎格），只给 `scroll` —— 代码不再读漏桶的输出。
     fn pad(x: f32, y: f32) -> InputSnapshot {
         InputSnapshot {
             scroll: Vec2::new(x, y),
-            scroll_fine: Vec2::new(x, y),
-            wheel_trackpad: true,
             ..Default::default()
         }
     }
 
-    /// 手指抬起后的「尾巴帧」：本帧没有任何滚轮事件（`wheel_trackpad` 因此为假），
-    /// 只剩 egui 漏桶放出来的那部分。
-    fn pad_tail(y: f32, at: f64) -> InputSnapshot {
+    /// 抬手后 egui 的漏桶还会放十几帧，但这些帧**没有任何滚轮事件**，`scroll` 为零。
+    /// 这类帧必须一动不动，画面才做到「松手即停」（惯性路线 2026-12-14 整条作废）。
+    fn no_wheel_event(at: f64) -> InputSnapshot {
         InputSnapshot {
             scroll: Vec2::ZERO,
-            scroll_fine: Vec2::new(0.0, y),
-            wheel_trackpad: false,
             time: at,
             ..Default::default()
         }
     }
 
-    /// 一轮滚动的性质必须钉在开头：画面滚到音符底下那一帧不许改道去调那颗音符，
-    /// 而触控板抬手后的漏桶尾巴要继续平移（本机实测这段尾巴约 170–200ms、最长 ≈3 格）。
+    /// 一轮滚动的性质必须钉在开头：画面滚到音符底下那一帧不许改道去调那颗音符；
+    /// 抬手之后的帧（本帧没有滚轮事件、只剩 egui 漏桶）一律不平移 —— 松手即停。
     #[test]
     fn a_scroll_stream_keeps_the_action_it_started_with() {
         let _prefs = crate::isolate_prefs();
@@ -2398,7 +2389,7 @@ mod tests {
         // 开头指针落在空处 → 这一轮钉成「平移」。
         let mut st = scroll_state();
         st.prefs.changepitch = true;
-        let mut first = pad(0.0, -40.0);
+        let mut first = pad(0.0, -32.0);
         first.pointer = Some(at);
         assert_eq!(roll(&mut st, &first), 0, "空处起滑只平移，不发命令");
         assert_eq!(st.viewport.start_layer, 1, "触控板一格 = 平移一层");
@@ -2406,7 +2397,7 @@ mod tests {
         // 平移把一颗音符送到了指针底下：同轮内不许改道。
         let (t, l) = st.viewport.cell_at(at).expect("指针还在网格内");
         st.doc.song.set(t, l, nbs_core::model::Note::new(0, 45));
-        let mut second = pad(0.0, -40.0);
+        let mut second = pad(0.0, -32.0);
         second.pointer = Some(at);
         second.time = 0.02;
         assert_eq!(
@@ -2416,20 +2407,21 @@ mod tests {
         );
         assert_eq!(st.viewport.start_layer, 2, "同一轮要接着平移");
 
-        // 抬手后的尾巴帧（本帧没有事件、只剩漏桶）：继续平移 —— 这就是惯性的来源。
-        let mut tail = pad_tail(-20.0, 0.05);
+        // 抬手后的尾巴帧（漏桶还在放，但本帧没有任何滚轮事件）：一动不动。
+        let mut tail = no_wheel_event(0.05);
         tail.pointer = Some(at);
         assert_eq!(roll(&mut st, &tail), 0, "尾巴帧不该发改属性的命令");
         assert_eq!(
-            st.viewport.start_layer, 3,
-            "抬手后尾巴仍要往前推（旧代码在这里把整段尾巴丢掉）"
+            (st.viewport.start_layer, st.viewport.sub_layer),
+            (2, 0.0),
+            "松手即停：egui 漏桶剩下的量不许再推视口（惯性路线已整条作废）"
         );
 
         // 停 0.3 秒再来一轮：重新按指针下的东西定性 → 这回该改音符了。
         let (t, l) = st.viewport.cell_at(at).expect("指针还在网格内");
         st.doc.song.set(t, l, nbs_core::model::Note::new(0, 45));
         let layer = st.viewport.start_layer;
-        let mut fresh = pad(0.0, -40.0);
+        let mut fresh = pad(0.0, -32.0);
         fresh.pointer = Some(at);
         fresh.time = 0.38;
         assert_eq!(
@@ -2444,11 +2436,11 @@ mod tests {
         st.prefs.changepitch = true;
         st.doc.song.set(3, 2, nbs_core::model::Note::new(0, 45));
         let over_note = pos2(st.viewport.tick_x(3) + 16.0, st.viewport.layer_y(2) + 16.0);
-        let mut first = pad(0.0, -40.0);
+        let mut first = pad(0.0, -32.0);
         first.pointer = Some(over_note);
         assert_eq!(roll(&mut st, &first), 1, "压在音符上起滑 = 改那颗音符");
         assert_eq!(st.viewport.start_layer, 0, "改音符的那一轮不平移");
-        let mut tail = pad_tail(-40.0, 0.04);
+        let mut tail = no_wheel_event(0.04);
         tail.pointer = Some(over_note);
         assert_eq!(
             roll(&mut st, &tail),
@@ -2458,25 +2450,39 @@ mod tests {
         assert_eq!(st.viewport.start_layer, 0, "改音符的那一轮尾巴也不平移");
     }
 
-    /// 鼠标滚轮（整格）保持原样：只认带事件的帧，egui 漏桶的尾巴不许继续平移，
-    /// 否则一格会变成 1.25 格、还要拖 200ms 才停。
+    /// 「松手即停」的回归闸：一轮滚动的最后一个事件帧之后，画面必须纹丝不动。
+    /// 漏桶里还剩多少都不读。这条替代原来那对「鼠标不继承触控板尾巴」的断言 ——
+    /// 它的旧前提（`smooth_scroll_delta` 非零 = 触控板）在 egui 0.31 根本不成立。
     #[test]
-    fn a_mouse_notch_does_not_inherit_the_trackpad_tail() {
+    fn the_viewport_never_moves_after_the_last_wheel_event() {
         let _prefs = crate::isolate_prefs();
         let grid = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 128.0));
         let at = pos2(100.0, 64.0);
-        let mut st = scroll_state();
-        let mut notch = wheel(0.0, -1.0);
-        notch.pointer = Some(at);
-        handle_grid_input(&mut st, &notch, grid);
-        let layer = st.viewport.start_layer;
-        let mut tail = pad_tail(-30.0, 0.02);
-        tail.pointer = Some(at);
-        handle_grid_input(&mut st, &tail, grid);
-        assert_eq!(
-            st.viewport.start_layer, layer,
-            "鼠标滚轮的漏桶尾巴不许继续平移"
-        );
+        let bursts = [
+            vec![wheel(0.0, -1.0)],
+            vec![pad(0.0, -26.0), pad(0.0, -7.0)],
+        ];
+        for (case, mut burst) in bursts.into_iter().enumerate() {
+            let mut st = scroll_state();
+            for (k, input) in burst.iter_mut().enumerate() {
+                input.pointer = Some(at);
+                input.time = 0.01 * k as f64;
+                handle_grid_input(&mut st, input, grid);
+            }
+            let frozen = (st.viewport.start_layer, st.viewport.sub_layer);
+            assert_ne!(frozen, (0, 0.0), "第 {case} 组：这一轮根本没滚动，断言是空的");
+            // 紧跟着几帧没有滚轮事件 —— 真机上正是漏桶还在放的那 150–250ms。
+            for i in 0..3 {
+                let mut tail = no_wheel_event(0.05 + i as f64 * 0.016);
+                tail.pointer = Some(at);
+                handle_grid_input(&mut st, &tail, grid);
+            }
+            assert_eq!(
+                (st.viewport.start_layer, st.viewport.sub_layer),
+                frozen,
+                "第 {case} 组：事件帧之后画面还在自己走 = 漏桶尾巴没切干净"
+            );
+        }
     }
 
     /// 一根滚得动的条：320×128 的网格（11 列 × 5 行）配 200 刻 / 40 层的歌。
@@ -2530,8 +2536,9 @@ mod tests {
         assert_eq!(st.viewport.start_layer, 0, "越界夹到 0，脏值夹到上限 10");
     }
 
-    /// #93.3：触控板的两个分量各走各的条，斜着滑两条一起动；不足一格的位移先进
-    /// 累加器，攒满一格才动（原版 `macos_scroll_temp_starta/b` 就是浮点累加）。
+    /// #93.3：触控板的两个分量各走各的条，斜着滑两条一起动；不足一格的位移落进**亚格**
+    /// （旧版是原版 `macos_scroll_temp_starta/b` 那种「攒够一格才动」的累加器，
+    /// 慢滑会被取整吞掉，2026-12-14 起由亚格视口取代）。
     #[test]
     fn trackpad_moves_each_axis_on_its_own_bar() {
         let _prefs = crate::isolate_prefs();
@@ -2549,21 +2556,30 @@ mod tests {
         scroll_bars(&mut st, &pad(0.0, -64.0), 32.0, BarAxis::Both);
         assert_eq!(st.viewport.start_layer, 12, "双指往上滑 = 往高层走");
 
-        // 半格一次：第一帧不动、两帧凑满一格。
-        st.viewport.start_tick = 0;
-        st.viewport.start_layer = 0;
-        st.interaction.scroll_carry = Vec2::ZERO;
+        // 半格一次：第一帧整格不动、那一格落在亚格里，第二帧凑满才进位。
+        st.viewport.set_view_tick(0.0);
+        st.viewport.set_view_layer(0.0);
         scroll_bars(&mut st, &pad(-16.0, -16.0), 32.0, BarAxis::Both);
         assert_eq!(
             (st.viewport.start_tick, st.viewport.start_layer),
             (0, 0),
-            "半格先攒着，不许直接取整成 0 丢掉"
+            "半格不许直接取整成 0 丢掉"
+        );
+        assert_eq!(
+            (st.viewport.sub_tick, st.viewport.sub_layer),
+            (0.5, 0.5),
+            "不足一格要立刻落在亚格上，慢滑才有连续位移"
         );
         scroll_bars(&mut st, &pad(-16.0, -16.0), 32.0, BarAxis::Both);
         assert_eq!(
             (st.viewport.start_tick, st.viewport.start_layer),
             (1, 1),
             "两帧凑满一格，两轴同时动"
+        );
+        assert_eq!(
+            (st.viewport.sub_tick, st.viewport.sub_layer),
+            (0.0, 0.0),
+            "凑满一格后亚格归零，不许重复计入"
         );
 
         // 悬停在哪根条上就只走那一根（原版 `sb_sel = i` 的门）。
@@ -2576,25 +2592,133 @@ mod tests {
             "指针在横向条上时，纵向滚动也归横向条"
         );
 
-        // 撞到上限后不许继续攒小数，否则反向时会先吐一次超程。
-        st.viewport.start_tick = st.doc.song.enda;
-        st.interaction.scroll_carry = Vec2::ZERO;
+        // 撞到上限后亚格也不许继续攒，否则反向时会先吐一次超程。
+        st.viewport.set_view_tick(st.doc.song.enda as f64);
         for _ in 0..20 {
             scroll_bars(&mut st, &pad(-8.0, 0.0), 32.0, BarAxis::Horizontal);
         }
         assert_eq!(st.viewport.start_tick, 200, "顶到上限就不再前进");
         assert_eq!(
-            st.interaction.scroll_carry.x, 0.0,
-            "每次被上限夹住都要清空累加器，20 帧攒不下 5 格"
+            st.viewport.sub_tick, 0.0,
+            "每次被上限夹住都要把亚格一起清掉，20 帧攒不下 5 格"
         );
         for _ in 0..4 {
             scroll_bars(&mut st, &pad(8.0, 0.0), 32.0, BarAxis::Horizontal);
         }
         assert_eq!(
-            st.viewport.start_tick,
-            st.doc.song.enda - 1,
-            "反向四帧（每帧 1/4 格）= 退一格，不能把攒着的 20 帧一次退光"
+            (st.viewport.start_tick, st.viewport.sub_tick),
+            (st.doc.song.enda - 1, 0.0),
+            "反向四帧（每帧 1/4 格）= 退一格，不能把夹住的那 20 帧一次退光"
         );
+    }
+
+    /// 一次事件里滚好几格（Windows 快速滚动真会给到 2–3 格）：每格都要走到，而且
+    /// `mousewheel_scroll_speed` 只乘「整格」那部分；非整格的一律按 1:1 像素换算。
+    #[test]
+    fn a_multi_notch_wheel_event_walks_every_notch() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = scroll_state();
+
+        st.viewport.set_view_layer(0.0);
+        scroll_bars(&mut st, &wheel(0.0, -3.0), 32.0, BarAxis::Both);
+        assert_eq!(
+            (st.viewport.start_layer, st.viewport.sub_layer),
+            (3, 0.0),
+            "一次三格就走三格，不许只算一格"
+        );
+
+        st.prefs.mousewheel_scroll_speed = 7;
+        st.viewport.set_view_layer(0.0);
+        scroll_bars(&mut st, &wheel(0.0, -3.0), 32.0, BarAxis::Both);
+        assert_eq!(st.viewport.start_layer, 21, "三格 × 设置 7 = 21 格");
+
+        // 1.5 格（60 像素）不算整格：走像素换算，速度档不参与，零头落在亚格上。
+        st.viewport.set_view_layer(0.0);
+        scroll_bars(&mut st, &wheel(0.0, -1.5), 32.0, BarAxis::Both);
+        assert_eq!(
+            (st.viewport.start_layer, st.viewport.sub_layer),
+            (1, 0.875),
+            "60px ÷ 32px = 1.875 层，不许被 speed 放大成 10.5 层"
+        );
+    }
+
+    /// 亚格必须进命中判定：视口停在半格时点标尺第 N 小节，落到第 N−1 小节就是点错列，
+    /// 不是观感问题（`ruler_tick` 少带亚格时正是如此）。
+    #[test]
+    fn the_ruler_hit_test_follows_the_sub_cell() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = scroll_state();
+        st.viewport.note_offset = 0.0;
+        let at = st.viewport.origin.x + 4.0 * st.viewport.cell();
+
+        st.viewport.set_view_tick(10.0);
+        assert_eq!(ruler_tick(&st.viewport, at), 14.0, "整格起点时沿用原公式");
+
+        st.viewport.set_view_tick(10.5);
+        assert_eq!(
+            (st.viewport.start_tick, st.viewport.sub_tick),
+            (10, 0.5),
+            "整数起点停在 10，另半格记在亚格里"
+        );
+        assert_eq!(ruler_tick(&st.viewport, at), 14.5, "半格起点要跟着挪半格");
+        assert_eq!(st.viewport.x_tick(at), 14, "取整后仍是第 14 列，不是 13 列");
+    }
+
+    /// 中键拖动本来就是连续位移：按下记的是含亚格的真实位置，移动按像素走，
+    /// 松手不回弹到整格。
+    #[test]
+    fn a_middle_drag_pan_keeps_the_sub_cell() {
+        let _prefs = crate::isolate_prefs();
+        let grid = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 128.0));
+        let mut st = scroll_state();
+        st.viewport.set_view_tick(5.0);
+        st.viewport.set_view_layer(5.0);
+        let drag = |st: &mut EditorState, at: Pos2, pressed: bool, released: bool| {
+            handle_grid_input(
+                st,
+                &InputSnapshot {
+                    hover: Some(at),
+                    pointer: Some(at),
+                    middle_pressed: pressed,
+                    middle_down: !released,
+                    middle_released: released,
+                    ..Default::default()
+                },
+                grid,
+            )
+        };
+        drag(&mut st, pos2(100.0, 60.0), true, false);
+        // 往右下拖 12 像素 = 内容往左上跑 = 起点减 12/32 格。
+        drag(&mut st, pos2(112.0, 72.0), false, false);
+        assert_eq!(
+            (st.viewport.start_tick, st.viewport.sub_tick),
+            (4, 0.625),
+            "拖 12 像素 = 0.375 格，5 − 0.375 = 4.625"
+        );
+        assert_eq!(st.viewport.sub_layer, 0.625, "纵向同样跟手");
+        drag(&mut st, pos2(112.0, 72.0), false, true);
+        assert_eq!(
+            (st.viewport.start_tick, st.viewport.sub_tick),
+            (4, 0.625),
+            "松手不许把亚格抹回整格"
+        );
+    }
+
+    /// 滚动条那一侧走「定位」语义：点滑轨 = 落整数槽、顺带清亚格（Q6 —— 滑块的几何
+    /// 本来就只按整数起点算，两边口径要一致）。
+    #[test]
+    fn clicking_a_scrollbar_track_is_a_position_and_clears_its_sub_cell() {
+        let _prefs = crate::isolate_prefs();
+        let hbar = Rect::from_min_size(pos2(0.0, 128.0), Vec2::new(320.0, 16.0));
+        let vbar = Rect::from_min_size(pos2(320.0, 0.0), Vec2::new(16.0, 128.0));
+        let mut st = scroll_state();
+        st.viewport.set_view_tick(7.25);
+        st.viewport.set_view_layer(3.5);
+        handle_scrollbar_input(&mut st, &mouse_xy(328.0, 64.0, true, true, false), hbar, vbar);
+        assert_eq!(st.viewport.sub_layer, 0.0, "点纵向滑轨 = 定位，亚格清掉");
+        assert_eq!(st.viewport.sub_tick, 0.25, "只点了一根条，另一根的亚格不动");
+        handle_scrollbar_input(&mut st, &mouse_xy(100.0, 136.0, true, true, false), hbar, vbar);
+        assert_eq!(st.viewport.sub_tick, 0.0, "点横向滑轨同理");
     }
 
     /// 前台有东西挡着时，滚轮和滚动条点击都不许落到背后的画布。原版的门是

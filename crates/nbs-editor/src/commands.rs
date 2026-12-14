@@ -1172,7 +1172,8 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
         }
         Command::Stop => {
             state.audio.clock_mut().stop_and_rewind();
-            state.viewport.start_tick = 0;
+            // 停止 = 回到原点，属「定位」语义 → 连亚刻一起归零（走 `set_view_tick`）。
+            state.viewport.set_view_tick(0.0);
         }
         Command::SeekHome => state.set_marker(0.0),
         Command::SeekEnd => state.set_marker(state.doc.song.song_length() as f64),

@@ -47,6 +47,11 @@ pub struct TabUi {
     pub scroll_tick: u32,
     /// 原版 `startb`：视口左上角那一层。
     pub scroll_layer: u32,
+    /// 视口的亚刻偏移（`Viewport::sub_tick`）。跟着存一份是必须的：#131 那套
+    /// 「解构式防漏」只覆盖本结构的字段，漏了它切回来会残留上一份标签的亚刻。
+    pub sub_scroll_tick: f32,
+    /// 视口的亚层偏移（`Viewport::sub_layer`）。
+    pub sub_scroll_layer: f32,
     /// 原版 `marker_pos`：播放头所在刻。端口真身在播放时钟里，切标签时收/装。
     pub playhead: f64,
     /// 原版 `section_exists`。
@@ -574,6 +579,8 @@ mod tests {
             brush: Note::new(7, 60),
             scroll_tick: 40,
             scroll_layer: 3,
+            sub_scroll_tick: 0.5,
+            sub_scroll_layer: 0.25,
             playhead: 12.5,
             section_exists: true,
             section_start: 4,

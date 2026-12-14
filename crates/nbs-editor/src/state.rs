@@ -2004,6 +2004,8 @@ impl EditorState {
             brush: self.current,
             scroll_tick: self.viewport.start_tick,
             scroll_layer: self.viewport.start_layer,
+            sub_scroll_tick: self.viewport.sub_tick,
+            sub_scroll_layer: self.viewport.sub_layer,
             playhead: self.audio.clock().position(),
             section_exists: self.section_exists,
             section_start: self.section_start,
@@ -2018,6 +2020,8 @@ impl EditorState {
             brush,
             scroll_tick,
             scroll_layer,
+            sub_scroll_tick,
+            sub_scroll_layer,
             playhead,
             section_exists,
             section_start,
@@ -2026,8 +2030,12 @@ impl EditorState {
             midi_file,
         } = ui;
         self.current = brush;
-        self.viewport.start_tick = scroll_tick;
-        self.viewport.start_layer = scroll_layer;
+        // 走 setter 而不是直接写字段：整数 + 亚格重新分解一次，脏数据（亚格 ≥1 或为负）
+        // 会被收进 [0,1) 而不是把视口画歪。
+        self.viewport
+            .set_view_tick(scroll_tick as f64 + sub_scroll_tick as f64);
+        self.viewport
+            .set_view_layer(scroll_layer as f64 + sub_scroll_layer as f64);
         // 原版 `marker_pos` 是每首一份的播放头。走 set_marker 而不是直接写，
         // 顺带把 `metronome_played = -1` 一起复位（set_song.gml:8）。
         self.set_marker(playhead);
@@ -2517,9 +2525,9 @@ impl EditorState {
             AxisScroll::Page(d) => (cur + i64::from(d) * total).clamp(0, max),
         } as u32;
         if vertical {
-            self.viewport.start_layer = next;
+            self.viewport.set_view_layer(next as f64);
         } else {
-            self.viewport.start_tick = next;
+            self.viewport.set_view_tick(next as f64);
         }
     }
 
@@ -3547,8 +3555,8 @@ mod tests {
         let mut st = EditorState::for_test();
         let home = st.active_tab().unwrap();
         st.current = Note::new(7, 60);
-        st.viewport.start_tick = 40;
-        st.viewport.start_layer = 3;
+        st.viewport.set_view_tick(40.75);
+        st.viewport.set_view_layer(3.25);
         st.section_exists = true;
         st.section_start = 4;
         st.section_end = 9;
@@ -3560,7 +3568,16 @@ mod tests {
         assert!(st.switch_tab(other));
         // 台上换成出厂值（原版新歌曲就是刚 create 出来的 obj_song）。
         assert_eq!(st.current, Note::default());
-        assert_eq!((st.viewport.start_tick, st.viewport.start_layer), (0, 0));
+        assert_eq!(
+            (
+                st.viewport.start_tick,
+                st.viewport.sub_tick,
+                st.viewport.start_layer,
+                st.viewport.sub_layer
+            ),
+            (0, 0.0, 0, 0.0),
+            "新上台那首用出厂位置，亚格也一样归零"
+        );
         assert!(!st.section_exists);
         assert_eq!((st.section_start, st.section_end), (0, 0));
         assert_eq!(st.insbox_start, 0);
@@ -3570,12 +3587,26 @@ mod tests {
         let parked = st.store.ui(home).unwrap().clone();
         assert_eq!(parked.brush, Note::new(7, 60));
         assert_eq!(parked.scroll_tick, 40);
+        assert_eq!(
+            (parked.sub_scroll_tick, parked.sub_scroll_layer),
+            (0.75, 0.25),
+            "亚格也得收进那一格的槽里，不然切回来会被上一份残留"
+        );
         assert_eq!(parked.midi_file, "demo.mid");
         assert_eq!(st.store.ui(other).unwrap().playhead, 0.0);
 
         assert!(st.switch_tab(home));
         assert_eq!(st.current, Note::new(7, 60));
-        assert_eq!((st.viewport.start_tick, st.viewport.start_layer), (40, 3));
+        assert_eq!(
+            (
+                st.viewport.start_tick,
+                st.viewport.sub_tick,
+                st.viewport.start_layer,
+                st.viewport.sub_layer
+            ),
+            (40, 0.75, 3, 0.25),
+            "切回来亚格要原样装回"
+        );
         assert_eq!(
             (st.section_exists, st.section_start, st.section_end),
             (true, 4, 9)

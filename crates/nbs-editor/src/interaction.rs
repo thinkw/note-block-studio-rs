@@ -22,11 +22,11 @@ pub enum DragMode {
         origin: (i64, i64),
         before: SelectionSnapshot,
     },
-    /// 中键 / 空格拖动画布。
+    /// 中键 / 空格拖动画布。记的是**含亚格**的真实位置，否则拖完松手会被拽回整格。
     PanView {
         start: Pos2,
-        start_tick: u32,
-        start_layer: u32,
+        start_tick: f64,
+        start_layer: f64,
     },
     DragScrollbarH { grab: f32 },
     DragScrollbarV { grab: f32 },
@@ -54,9 +54,6 @@ pub struct Interaction {
     pub hover: Option<(i64, i64)>,
     /// 拖拽越过网格边界时的自动滚动增量（每帧累加，上限 4 格）。
     pub edge_scroll: Vec2,
-    /// 触控板滚动的浮点余量（原版 `macos_scroll_temp_starta/b`）：x 管刻、y 管层，
-    /// 不足一格的滑动先进这里，攒够一整格才动 `start_tick` / `start_layer`。
-    pub scroll_carry: Vec2,
     /// 正在进行的这一轮滚动（见 `grid::scroll_gesture`）。`None` = 轮与轮之间。
     pub scroll_gesture: Option<ScrollGesture>,
     pub cursor: CursorIcon,
@@ -80,7 +77,6 @@ impl Default for Interaction {
             latest_pos: None,
             hover: None,
             edge_scroll: Vec2::ZERO,
-            scroll_carry: Vec2::ZERO,
             scroll_gesture: None,
             cursor: CursorIcon::Default,
             click_in_grid: false,
@@ -132,13 +128,13 @@ pub enum ScrollAction {
     Key,
 }
 
-/// 正在进行的这一轮滚动。触控板一轮 = 手指按下到抬起后的漏桶放完，可能几十帧；
+/// 正在进行的这一轮滚动。触控板一轮 = 手指按下到抬起，可能几十帧；
 /// 期间指针底下的格子会随画面移动而变，所以判定必须在轮开始时钉住。
+///
+/// 这里**不再记输入源**：步长由「这一笔是不是整格」当场决定（`grid::scroll_bars`），
+/// 抬手后漏桶剩下的量一律不读 —— 惯性已按 2026-12-14 的拍板整条作废。
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollGesture {
-    /// true = 触控板细滑：整格之外的漏桶余量（`scroll_fine`）也要放行。
-    /// false = 鼠标滚轮：只认带事件的帧，漏桶尾巴不平移（否则一格会变 1.25 格、拖 200ms）。
-    pub touch: bool,
     pub action: ScrollAction,
     /// 最近一次看到这轮输入的 egui 时间（秒），超过 `grid::SCROLL_STREAM_GAP` 就算新一轮。
     pub seen_at: f64,
@@ -161,64 +157,35 @@ pub struct InputSnapshot {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    /// `raw_scroll_delta`：本帧到达的滚轮量，单位是逻辑像素。
+    /// **刻意不读 `smooth_scroll_delta`**：那是 egui 漏桶的输出，对鼠标滚轮同样生效
+    /// （`is_smooth` 只在 `Point` 且不足 8px 时才为真，`Line` 一律进桶），
+    /// 拿它当触控板判据会把鼠标带进亚格路径。本机实测一格的尾巴长 154.6 / 227.4 / 246.3 ms。
+    /// 一格滚轮在这里是 `grid::NOTCH_PX`（40）像素。
     pub scroll: Vec2,
-    /// `smooth_scroll_delta`：egui 把滚轮量过一遍漏桶（`input_state/mod.rs:369-385`，
-    /// 每帧放 `1 − 0.1^(dt/0.1)` ≈ 32%）后本帧放出来的那部分。
-    /// **注意**：这个桶对鼠标滚轮同样生效，所以它非零并不代表来自触控板 ——
-    /// 本机实测（Precision Touchpad YML1176）鼠标一格也会给出 `fine ≈ 12.8`。
-    /// 真正的来源判据是 `wheel_trackpad`。
-    pub scroll_fine: Vec2,
-    /// 本帧的滚轮事件像触控板：出现过分数的格（Windows 一格 = 120 的整数倍，
-    /// 精确触控板给的是小数），或单事件不足一整格。
-    pub wheel_trackpad: bool,
     /// `InputState::time`：给滚轮流定超时用（反应式渲染下帧数不能当时间用）。
     pub time: f64,
 }
 
 impl InputSnapshot {
     pub fn read(ui: &Ui) -> Self {
-        ui.input(|i| {
-            // 判来源：Windows 的鼠标滚轮每事件是 120 的整数倍（winit 除以 120 后是
-            // 1.0 / 3.0 这种整数格），精确触控板给的是小数、且常常不足一格。
-            // 本机 900 条事件实测：91% 是小数格，鼠标那一段全是整数格。
-            let sub_notch = |v: f32| -> bool {
-                let a = v.abs();
-                a > 0.0 && (a < 1.0 || (a - a.round()).abs() >= 0.011)
-            };
-            let mut trackpad = false;
-            for event in i.events.iter() {
-                if let egui::Event::MouseWheel { unit, delta, .. } = event {
-                    let fine = match unit {
-                        egui::MouseWheelUnit::Point => true,
-                        egui::MouseWheelUnit::Page => false,
-                        egui::MouseWheelUnit::Line => sub_notch(delta.x) || sub_notch(delta.y),
-                    };
-                    if fine {
-                        trackpad = true;
-                        break;
-                    }
-                }
-            }
-            Self {
-                hover: i.pointer.hover_pos(),
-                pointer: i.pointer.latest_pos(),
-                primary_pressed: i.pointer.button_pressed(egui::PointerButton::Primary),
-                primary_down: i.pointer.primary_down(),
-                primary_released: i.pointer.button_released(egui::PointerButton::Primary),
-                secondary_pressed: i.pointer.button_pressed(egui::PointerButton::Secondary),
-                secondary_down: i.pointer.secondary_down(),
-                secondary_released: i.pointer.button_released(egui::PointerButton::Secondary),
-                middle_pressed: i.pointer.button_pressed(egui::PointerButton::Middle),
-                middle_down: i.pointer.middle_down(),
-                middle_released: i.pointer.button_released(egui::PointerButton::Middle),
-                ctrl: i.modifiers.ctrl,
-                shift: i.modifiers.shift,
-                alt: i.modifiers.alt,
-                scroll: i.raw_scroll_delta,
-                scroll_fine: i.smooth_scroll_delta,
-                wheel_trackpad: trackpad,
-                time: i.time,
-            }
+        ui.input(|i| Self {
+            hover: i.pointer.hover_pos(),
+            pointer: i.pointer.latest_pos(),
+            primary_pressed: i.pointer.button_pressed(egui::PointerButton::Primary),
+            primary_down: i.pointer.primary_down(),
+            primary_released: i.pointer.button_released(egui::PointerButton::Primary),
+            secondary_pressed: i.pointer.button_pressed(egui::PointerButton::Secondary),
+            secondary_down: i.pointer.secondary_down(),
+            secondary_released: i.pointer.button_released(egui::PointerButton::Secondary),
+            middle_pressed: i.pointer.button_pressed(egui::PointerButton::Middle),
+            middle_down: i.pointer.middle_down(),
+            middle_released: i.pointer.button_released(egui::PointerButton::Middle),
+            ctrl: i.modifiers.ctrl,
+            shift: i.modifiers.shift,
+            alt: i.modifiers.alt,
+            scroll: i.raw_scroll_delta,
+            time: i.time,
         })
     }
 }
