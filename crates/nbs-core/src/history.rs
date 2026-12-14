@@ -157,6 +157,10 @@ impl History {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    /// 一条编辑都没记过（撤销和重做两边都空）。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
     pub fn cursor(&self) -> usize {
         self.cursor
     }

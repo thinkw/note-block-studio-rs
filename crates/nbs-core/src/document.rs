@@ -155,6 +155,16 @@ impl Document {
         }
     }
 
+    /// 「从没动过的空白标签」：载入文件 / 导入 MIDI 时优先复用这种格子，不再另开标签。
+    ///
+    /// 三条都要满足：没有音符、没落过盘（`filename` 为空）、撤销栈一条不剩。
+    /// 护栏用撤销栈而不是 `song.dirty`：`dirty` 只被音符增删置真（`model.rs` 的
+    /// `set` / `remove`），改 tempo、改图层、改歌曲信息那一类只进历史不置 `dirty`，
+    /// 光看 `dirty` 会把「一个音符没敲但配好了层和速度」的格子当空白吞掉。
+    pub fn is_untouched_blank(&self) -> bool {
+        self.song.total_blocks == 0 && self.song.filename.is_none() && self.history.is_empty()
+    }
+
     pub fn begin(&mut self, label: impl Into<String>) -> Tx<'_> {
         Tx {
             selection_before: self.selection.clone(),

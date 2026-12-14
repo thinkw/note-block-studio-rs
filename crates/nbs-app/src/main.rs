@@ -1,13 +1,13 @@
 //! Open Note Block Studio — Rust 重写版桌面入口 + 无界面批处理 CLI。
 //!
 //! ```text
-//! cargo run -p nbs-app                                 # 打开演示曲（GUI）
+//! cargo run -p nbs-app                                 # 空白工作区（GUI）
 //! cargo run -p nbs-app -- path/to/song.nbs            # 直接打开 .nbs
 //! cargo run -p nbs-app -- --info song.nbs             # 打印歌曲信息
 //! cargo run -p nbs-app -- --export-wav song.nbs out.wav
 //! cargo run -p nbs-app -- --export-midi song.nbs out.mid
 //! cargo run -p nbs-app -- --export-png song.nbs out.png
-//! cargo run -p nbs-app -- --export-fx-video song.nbs out/ --from 0 --to 10   # 透明背景特效视频
+//! cargo run -p nbs-app -- --export-fx-video song.nbs out/fx.mov --from 0 --to 10   # 透明背景特效视频
 //! cargo run -p nbs-app -- --export-schematic song.nbs out.schematic
 //! cargo run -p nbs-app -- song.nbs --control            # 界面 + 外部控制（127.0.0.1）
 //! ```
@@ -77,8 +77,8 @@ struct NbsApp {
 
 impl NbsApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // 语言要在建状态之前定好：演示曲描述、下面这条启动就写进状态栏的提示，
-        // 都是「生成那一刻」定型的（原版同样在 load_settings 里先把 language 读好）。
+        // 语言要在建状态之前定好：下面那条启动就写进状态栏的提示是「生成那一刻」
+        // 定型的，欢迎窗和菜单文案也按它画（原版同样在 load_settings 里先把 language 读好）。
         nbs_editor::set_language(nbs_io::prefs::Preferences::load().language);
         let mut state = EditorState::new();
         // 文件选择交给系统组件（原版的选框就是 Win32 的），编辑器只提请求。
@@ -115,12 +115,10 @@ impl NbsApp {
         if let Some(arg) = std::env::args().nth(1) {
             let path = PathBuf::from(arg);
             if path.extension().and_then(|s| s.to_str()) == Some("nbs") {
-                // 原版启动文件走 load_song(fn, 0, 1)：替换第 1 个标签，取消则保留原曲。
-                nbs_editor::commands::dispatch(
-                    &mut state,
-                    Command::OpenReplacingFirst(Some(path)),
-                    &cc.egui_ctx,
-                );
+                // 端口自加（2026-12-13）：启动文件和菜单打开走同一条路——开机那一格是
+                // 没动过的空白，直接被这份文件填上；用户已经敲过东西才另开标签。
+                // 原版是 `load_song(fn, 0, 1)` 替换首标签，这里不再复刻那套确认框。
+                nbs_editor::commands::dispatch(&mut state, Command::OpenPath(path), &cc.egui_ctx);
             }
         }
         // 外部控制：命令行、环境变量、设置页三层都没点名就一行代码都不多跑
@@ -756,7 +754,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
              --export-audio <song.nbs> <out.mp3|wav|aiff|flac> [--rate N] [--channels N]  非 WAV 才经 ffmpeg 转码\n\
              --export-midi <song.nbs> <out.mid>        导出 SMF MIDI\n\
              --export-png <song.nbs> <out.png>         导出 PNG 谱面\n\
-             --export-fx-video <song.nbs> <outdir> [--from S --to S --fps N --w PX --h PX --ids a,b --params JSON --ffmpeg PATH --qa N,N]  导出透明背景特效视频\n\
+             --export-fx-video <song.nbs> <out.mov> [--from S --to S --fps N --w PX --h PX --ids a,b --params JSON --ffmpeg PATH --qa N,N]  导出透明背景特效视频\n\
              --export-schematic <song.nbs> <out.schematic>  导出原理图\n\
              --export-datapack <song.nbs> <out.zip|目录名>  导出 Minecraft 数据包\n\
              --export-nbp <song.nbs> <out.nbp>         导出选区片段\n\

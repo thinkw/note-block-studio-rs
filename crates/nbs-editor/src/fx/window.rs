@@ -126,27 +126,30 @@ impl FallbackClock {
     }
 }
 
-/// 底部琴键栏用多大倍率、画不画。
+/// 底部琴键栏用多大倍率、留不留那条带、画不画键盘。
 ///
-/// `wanted` 是导出那扇在界面 `piano_scale` 之上再乘的那一档：`None` = 浮窗，照界面那条；
-/// `Some(0)` = 不画；`Some(x)` = 界面那条 ×x。倍率再大也不能把画面吃光，至少给舞台留 120px。
-fn band_scale(area_h: f32, prefs_scale: f32, wanted: Option<f32>) -> (f32, bool) {
+/// `wanted` 是导出那扇在界面 `piano_scale` 之上再乘的那一档，连带「画不画」一起给：
+/// `None` = 浮窗，照界面那条且必画；`Some((倍率, 画不画))` = 导出那扇的口径。
+/// 倍率 `<=0` 把带整块收回给舞台（落点钉画面底缘），此时画不画都没东西可画。
+/// 倍率再大也不能把画面吃光，至少给舞台留 120px。
+fn band_scale(area_h: f32, prefs_scale: f32, wanted: Option<(f32, bool)>) -> (f32, bool, bool) {
     let clamp = |s: f32| s.min(((area_h - 120.0) / PANEL_HEIGHT).max(0.1)).max(0.1);
     match wanted {
-        None => (clamp(prefs_scale), true),
-        Some(x) if x <= 0.0 => (clamp(prefs_scale), false),
-        Some(x) => (clamp(prefs_scale * x), true),
+        None => (clamp(prefs_scale), true, true),
+        Some((x, _)) if x <= 0.0 => (clamp(prefs_scale), false, false),
+        Some((x, draw)) => (clamp(prefs_scale * x), true, draw),
     }
 }
 
 /// 浮窗与离线导出共用的分带：`(琴键栏, 舞台, 键盘摆放)`。
 ///
-/// 开着钢琴时底部留一条 `PANEL_HEIGHT × scale`，命中线在条顶往下 `BLACK_LIFT`（白键面沿）。
-/// 关掉钢琴时那一条整块收回给舞台（用户拍的口径），键盘摆放仍按同样的 `scale` 算 ——
+/// `reserve` 为真时底部留一条 `PANEL_HEIGHT × scale`，命中线在条顶往下 `BLACK_LIFT`（白键面沿）。
+/// 留不留这条带和画不画键盘是两回事（画不画由 [`band_scale`] 第三个返回值管，那条带照样留着），
+/// 这里只管几何。带收回给舞台时（用户拍的口径），键盘摆放仍按同样的 `scale` 算 ——
 /// 横向槽位不变，只把命中线钉到画面底缘：`fit` 会往下方推 `BLACK_LIFT × scale`，
 /// 所以锚点先抬回去那么多。
-fn band(area: Rect, scale: f32, piano: bool) -> (Rect, Rect, KeyboardLayout) {
-    if piano {
+fn band(area: Rect, scale: f32, reserve: bool) -> (Rect, Rect, KeyboardLayout) {
+    if reserve {
         let panel_height = PANEL_HEIGHT * scale;
         let panel = Rect::from_min_size(
             Pos2::new(area.min.x, area.max.y - panel_height),
@@ -178,9 +181,10 @@ pub struct FxWindowShared {
     frame_clock: Mutex<Option<FrameClock>>,
     size: Mutex<Option<Vec2>>,
     close_requested: AtomicBool,
-    /// 底部琴键栏的额外倍率（口径见 [`band_scale`]）。浮窗不动这条，所以默认 `None` = 照界面那条；
-    /// 只有离线导出按界面那一条滑杆写它。不进 `Visuals`，免得被 `sync` 每帧冲掉。
-    piano_scale: Mutex<Option<f32>>,
+    /// 底部琴键栏的 `(倍率, 画不画)`（口径见 [`band_scale`]）。浮窗不动这条，所以默认 `None`
+    /// = 照界面那条且必画；只有离线导出按导出那扇的两个控件写它。不进 `Visuals`，
+    /// 免得被 `sync` 每帧冲掉。
+    piano: Mutex<Option<(f32, bool)>>,
 }
 
 impl FxWindowShared {
@@ -198,14 +202,15 @@ impl FxWindowShared {
             frame_clock: Mutex::new(None),
             size: Mutex::new(None),
             close_requested: AtomicBool::new(false),
-            piano_scale: Mutex::new(None),
+            piano: Mutex::new(None),
         }
     }
 
-    /// 离线导出用：底部琴键栏在界面 `piano_scale` 之上再乘多少（`0` = 不画，整块高度给舞台）。
-    /// 键盘和特效吃同一个倍率，所以拖动时两者一起挪。
-    pub fn set_piano_scale(&self, factor: f32) {
-        *self.piano_scale.lock().unwrap_or_else(|e| e.into_inner()) = Some(factor);
+    /// 离线导出用：底部琴键栏在界面 `piano_scale` 之上再乘多少（带高＝偏移量），以及画不画。
+    /// 倍率 `0` = 那条带收回给舞台，落点钉画面底缘，此时 `draw` 不参与（没地方可画）；
+    /// 倍率 `>0` 且 `draw=false` 就是「键盘不画、偏移照留」——带仍空着，落点仍在带顶。
+    pub fn set_piano(&self, factor: f32, draw: bool) {
+        *self.piano.lock().unwrap_or_else(|e| e.into_inner()) = Some((factor, draw));
     }
 
     fn audio_active(&self) -> bool {
@@ -315,9 +320,9 @@ impl FxWindowShared {
         }
 
         let visuals = self.visuals.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let wanted = *self.piano_scale.lock().unwrap_or_else(|e| e.into_inner());
-        let (scale, piano) = band_scale(area.height(), visuals.piano_scale, wanted);
-        let (panel, stage_area, keyboard) = band(area, scale, piano);
+        let wanted = *self.piano.lock().unwrap_or_else(|e| e.into_inner());
+        let (scale, reserve, draw) = band_scale(area.height(), visuals.piano_scale, wanted);
+        let (panel, stage_area, keyboard) = band(area, scale, reserve);
         let forced = *self.frame_clock.lock().unwrap_or_else(|e| e.into_inner());
         let (transport, now, dt) = resolve_clock(
             forced,
@@ -358,9 +363,11 @@ impl FxWindowShared {
             flats: visuals.flags.flats,
             show_chart: false,
         };
-        // 关掉钢琴时整段不落笔（精灵图缺失时 `paint_piano_keys` 自己也是空转，
+        // 那条勾关掉时整段不落笔（精灵图缺失时 `paint_piano_keys` 自己也是空转，
         // 但这里得让「不画」这件事由开关说了算，而不是靠资源在不在）。
-        if piano {
+        // 注意只掐这一步：`keyboard` 仍照原几何传给特效当轨道与落点依据，
+        // 所以「不画键盘」不会把带收回，落点还在带顶。
+        if draw {
             paint_piano_keys(
                 &p,
                 &visuals.theme,
@@ -513,15 +520,15 @@ mod tests {
         assert!(keyboard.slots > 0);
     }
 
-    /// 关掉钢琴（导出那扇的开关）：那一条高度整个收回给舞台，横向槽位与开着时逐像素
+    /// 倍率打 0（导出那扇把带收回给舞台）：那一条高度整个收回，横向槽位与留着时逐像素
     /// 一致，只把命中线钉到画面底缘 —— 换档不该让整台键盘左右跳。
     #[test]
-    fn switching_the_piano_off_gives_the_whole_height_to_the_stage() {
+    fn taking_the_band_back_gives_the_whole_height_to_the_stage() {
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
         for scale in [1.0, 0.75, 1.5] {
             let (_, stage_on, keys_on) = band(area, scale, true);
             let (panel, stage_off, keys_off) = band(area, scale, false);
-            assert_eq!(stage_off, area, "关掉钢琴舞台要吃满整幅");
+            assert_eq!(stage_off, area, "收回那条带时舞台要吃满整幅");
             assert!(stage_off.height() > stage_on.height());
             assert_eq!(panel.height(), 0.0, "那条带不留高度");
             assert_eq!(keys_off.origin.y, area.max.y, "命中线要落在画面底缘");
@@ -530,24 +537,45 @@ mod tests {
         }
     }
 
-    /// 导出那扇的倍率档：`None` 照界面那条、`Some(0)` 不画、`Some(x)` 在界面那条之上**再乘**，
-    /// 画面矮时仍要给舞台留 120px。
+    /// 导出那扇的倍率档：`None` 照界面那条且必画、`Some((倍率, 画不画))` 里倍率是乘在界面那条
+    /// **之上**的，倍率 `0` 既没带也没键盘可画，画面矮时仍要给舞台留 120px。
     #[test]
     fn the_export_scale_sits_on_top_of_the_window_one() {
-        assert_eq!(band_scale(720.0, 1.0, None), (1.0, true));
+        assert_eq!(band_scale(720.0, 1.0, None), (1.0, true, true), "浮窗那条路必画");
         assert_eq!(
-            band_scale(720.0, 1.0, Some(0.0)),
-            (1.0, false),
-            "0 是不画，横向槽仍照界面那条摆"
+            band_scale(720.0, 1.0, Some((0.0, true))),
+            (1.0, false, false),
+            "倍率 0：带收回，横向槽仍照界面那条摆"
         );
-        assert_eq!(band_scale(720.0, 1.0, Some(-1.0)), (1.0, false));
-        assert_eq!(band_scale(720.0, 1.0, Some(0.5)), (0.5, true));
-        assert_eq!(band_scale(720.0, 0.75, Some(2.0)), (1.5, true), "两档是相乘的");
+        assert_eq!(band_scale(720.0, 1.0, Some((0.0, false))), (1.0, false, false));
+        assert_eq!(band_scale(720.0, 1.0, Some((-1.0, true))), (1.0, false, false));
+        assert_eq!(band_scale(720.0, 1.0, Some((0.5, true))), (0.5, true, true));
         assert_eq!(
-            band_scale(300.0, 1.0, Some(4.0)).0,
+            band_scale(720.0, 1.0, Some((0.5, false))),
+            (0.5, true, false),
+            "不画键盘也得把那条带留着 —— 偏移就是这条带高"
+        );
+        assert_eq!(band_scale(720.0, 0.75, Some((2.0, true))), (1.5, true, true), "两档是相乘的");
+        assert_eq!(
+            band_scale(300.0, 1.0, Some((4.0, true))).0,
             (300.0 - 120.0) / PANEL_HEIGHT,
             "画面矮时夹到留 120px"
         );
-        assert_eq!(band_scale(300.0, 1.0, Some(0.001)).0, 0.1);
+        assert_eq!(band_scale(300.0, 1.0, Some((0.001, true))).0, 0.1);
+    }
+
+    /// 「不画键盘、偏移照留」那一档：几何必须和画键盘时逐像素相同（带仍留着、落点仍在带顶），
+    /// 差别只在 `band_scale` 的第三个返回值。少画一笔，不该挪动任何东西。
+    #[test]
+    fn an_undrawn_keyboard_keeps_the_band_and_the_landing_line() {
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let (scale, reserve, draw) = band_scale(area.height(), 1.0, Some((1.0, false)));
+        assert_eq!((reserve, draw), (true, false));
+        let drawn = band(area, scale, true);
+        let bare = band(area, scale, reserve);
+        assert_eq!(drawn, bare, "画不画键盘不该改变任何矩形");
+        assert!(bare.0.height() > 0.0, "那条带仍占着高度");
+        assert_eq!(bare.1.max.y, bare.0.min.y, "舞台停在带顶");
+        assert_eq!(bare.2.origin.y, bare.0.min.y + BLACK_LIFT * scale, "落点还在带顶");
     }
 }

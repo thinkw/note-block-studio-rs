@@ -272,12 +272,6 @@ pub enum Command {
     /// 文件选择框被取消 = 原版 `save_song` 返回 0 = `confirm` 返回 -1：
     /// 正挂在它上面的那次关标签作废。
     DialogCancelled,
-    /// 欢迎窗 / 启动文件的 `load_song(..., replace = 1)`：`None` 先弹打开框。
-    OpenReplacingFirst(Option<PathBuf>),
-    /// 替换首标签问句答「是」：先保存第 1 个标签。
-    ReplaceFirstSave(crate::tabs::SongId),
-    /// 第 1 个标签的保存决定已办完：关掉它（不补空标签）并载入新歌。
-    ReplaceFirstFinish(crate::tabs::SongId),
     /// 文件对话框确定。
     DialogConfirm(PathBuf),
     RunMacro(Macro),
@@ -463,76 +457,6 @@ fn restore_previous_tab(state: &mut EditorState) {
     if let Some(prev) = pending.previous {
         state.switch_tab(prev);
     }
-}
-
-fn replace_restore_previous(state: &mut EditorState) {
-    let Some(pending) = state.pending_replace.take() else {
-        return;
-    };
-    if let Some(prev) = pending.previous {
-        if state.store.contains(prev) {
-            state.switch_tab(prev);
-        }
-    }
-    state.window = None;
-    state.file_dialog = None;
-}
-
-fn replace_begin(state: &mut EditorState, ctx: &Context) {
-    let Some(target) = state.pending_replace.as_ref().map(|p| p.target) else {
-        return;
-    };
-    if !state.store.contains(target) {
-        state.pending_replace = None;
-        return;
-    }
-    if state.active_tab() == Some(target) {
-        state.audio.stop();
-    } else if !state.switch_tab(target) {
-        state.pending_replace = None;
-        return;
-    }
-    if !state.doc.song.dirty || state.player {
-        dispatch(state, Command::ReplaceFirstFinish(target), ctx);
-        return;
-    }
-    let text = confirm_prompt_text(state, target, false);
-    state.modals = ModalQueue::yes_no_cancel(
-        tr("Confirm", "确定"),
-        &text,
-        Command::ReplaceFirstSave(target),
-        Command::ReplaceFirstFinish(target),
-    );
-}
-
-fn replace_finish(state: &mut EditorState, id: crate::tabs::SongId) {
-    if state.pending_replace.as_ref().map(|p| p.target) != Some(id) {
-        return;
-    }
-    let Some(pending) = state.pending_replace.take() else {
-        return;
-    };
-    let Some(path) = pending.path else {
-        replace_restore_previous(state);
-        return;
-    };
-    let backup = if state.active_tab() == Some(id) {
-        state.song_backup_path.clone()
-    } else {
-        state.store.backup_path(id).cloned()
-    };
-    if let Some(prev) = pending.previous {
-        if state.store.contains(prev) {
-            state.switch_tab(prev);
-        }
-    }
-    if let Some(path) = backup {
-        let _ = std::fs::remove_file(path);
-    }
-    // 原版 close_song(0, 1)：nonew = 1，表空了不补新歌，紧接着由 open_song_nbs 建新标签。
-    state.close_tab(id);
-    state.window = None;
-    open_nbs_at(state, &path, false);
 }
 
 /// `confirm.gml` 的六种文案：普通关闭 / 退出 × 有文件名 / 无文件名 × 中英文。
@@ -1348,8 +1272,6 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
             state.pending_close_set = None;
             if state.quit.is_some() {
                 dispatch(state, Command::QuitCancel, ctx);
-            } else if state.pending_replace.is_some() {
-                replace_restore_previous(state);
             } else {
                 // 关标签问句：`close_song.gml:15-16` 先无条件切回原来那一首，
                 // 再因为 `decision < 0` 直接返回，这一首保持打开（用户要求 #131）。
@@ -1504,51 +1426,8 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
                 dispatch(state, Command::CloseTabSetNext, ctx);
             }
         }
-        Command::OpenReplacingFirst(path) => {
-            if state.pending_replace.is_some() || !state.modals.is_empty() {
-                return;
-            }
-            let Some(target) = state.store.order().first().copied() else {
-                return;
-            };
-            let previous = state.store.active();
-            state.window = None;
-            state.pending_replace = Some(crate::state::PendingReplace {
-                target,
-                previous,
-                path,
-            });
-            if state
-                .pending_replace
-                .as_ref()
-                .is_some_and(|p| p.path.is_some())
-            {
-                replace_begin(state, ctx);
-            } else {
-                dispatch(state, Command::OpenDialog(DialogAction::OpenSong), ctx);
-            }
-        }
-        Command::ReplaceFirstSave(id) => {
-            if state.pending_replace.as_ref().map(|p| p.target) != Some(id) {
-                return;
-            }
-            if let Some(path) = state.doc.song.filename.clone() {
-                if save_stage(state, path) {
-                    dispatch(state, Command::ReplaceFirstFinish(id), ctx);
-                } else {
-                    replace_restore_previous(state);
-                }
-            } else {
-                dispatch(state, Command::OpenDialog(DialogAction::SaveSong), ctx);
-            }
-        }
-        Command::ReplaceFirstFinish(id) => replace_finish(state, id),
         Command::DialogCancelled => {
             state.pending_close_set = None;
-            if state.pending_replace.is_some() {
-                replace_restore_previous(state);
-                return;
-            }
             // 退出流程的另存为取消 = `save_song` 返回 0：程序退出中止，原生关闭转恢复文件。
             if let Some(id) = state.quit.as_ref().and_then(|q| q.awaiting_save) {
                 let cmd = if state
@@ -1956,9 +1835,10 @@ machine that is already built; change the machine or its speed and these chests 
             state.midi_tab = 0;
             // 原版 `open_midi.gml:35-37`：`create(obj_song)` + `array_push(songs, ...)`
             // + 直接把 `song` 指到最后一个，也就是另开一个标签，不覆盖台前那首
-            // （`replace = isplayer`，播放器模式没实现，永远走新建）。视口、播放头、
-            // 区间跟着新标签那份出厂界面状态一起归零（用户要求 #131）。
-            state.open_tab(Document::with_song(song));
+            // （`replace = isplayer`，播放器模式没实现，永远走新建）。端口自加
+            // （2026-12-13）：台前是没动过的空白谱时填进那一格，开机后导 MIDI 就是这条。
+            // 视口、播放头、区间跟着出厂界面状态一起归零（用户要求 #131）。
+            state.park_song(song);
             state.save_prefs();
             state.set_message(match report {
                 Some(report) if crate::lang() == 1 => format!(
@@ -2385,6 +2265,9 @@ machine that is already built; change the machine or its speed and these chests 
         Command::OpenDialog(action) => {
             let initial = if action == DialogAction::SaveTranscriptionMidi {
                 state.transcription.preview.as_ref().map(|asset| PathBuf::from(&asset.name))
+            } else if action == DialogAction::PickFxVideoSaveAs {
+                // 特效视频的产物框：起始目录跟着上一次导出走，没导过才看当前这首在哪。
+                crate::fx_video::dialog_initial(state)
             } else if action.is_save() {
                 state.doc.song.filename.clone()
             } else {
@@ -2420,6 +2303,12 @@ machine that is already built; change the machine or its speed and these chests 
                 _ => None,
             };
             let mut dialog = FileDialog::for_action(action, initial.as_ref(), start.as_deref());
+            if action == DialogAction::PickFxVideoSaveAs {
+                // 目录仍由 `initial` 决定（上一次导出选到哪），只有文件名这一格现算：
+                // `<曲名>_<起>-<止>s_<fps>fps.mov`，见 `fx_video::suggested_name`。
+                dialog.name = crate::fx_video::suggested_name(state);
+                dialog.refresh();
+            }
             if action == DialogAction::ExportAudio {
                 // 原版把保存对话框的文件类型绑在所选导出格式上（.mp3/.wav/.aiff/.flac）。
                 if let Some(f) = audio_format(state) {
@@ -2487,29 +2376,17 @@ machine that is already built; change the machine or its speed and these chests 
                 .unwrap_or(DialogAction::OpenSong);
             match action {
                 DialogAction::OpenSong => {
-                    if state.pending_replace.is_some() {
-                        if let Some(p) = &mut state.pending_replace {
-                            p.path = Some(path);
-                        }
-                        state.window = None;
-                        replace_begin(state, ctx);
-                    } else {
-                        dispatch(state, Command::OpenPath(path), ctx);
-                    }
+                    // 没有「替换首标签」这一支了：开回来的路径和菜单打开走同一条，
+                    // 台前是空白格就填它（`Command::OpenPath` → `open_nbs_at`）。
+                    // 窗口留给 `open_nbs_at` 自己处置——它要看换歌**之前**开着的是哪扇。
+                    dispatch(state, Command::OpenPath(path), ctx);
                 }
                 // 保存框交回来的落盘就是 `Command::SavePath` 那一整套；这里直接调
                 // 它抽出来的 `save_stage`，好拿到成没成 —— 关标签正挂在这个框上时，
                 // 存成了才接着关，存不下就作废（用户要求 #131）。
                 DialogAction::SaveSong => {
                     let saved = save_stage(state, path);
-                    if let Some(p) = state.pending_replace.as_ref() {
-                        let cmd = if saved {
-                            Command::ReplaceFirstFinish(p.target)
-                        } else {
-                            Command::DialogCancelled
-                        };
-                        dispatch(state, cmd, ctx);
-                    } else if let Some(p) = state.pending_close {
+                    if let Some(p) = state.pending_close {
                         let cmd = if saved {
                             Command::CloseTabFinish(p.id)
                         } else {
@@ -2575,18 +2452,20 @@ machine that is already built; change the machine or its speed and these chests 
                     state.window = Some(WindowKind::Preferences);
                     dispatch(state, Command::SavePreferences, ctx);
                 }
-                // 端口自加：特效视频那扇的两个「浏览…」。选完回到那扇窗（同一时间只开一个窗口，
+                // 端口自加：特效视频那扇的两个框。选完回到那扇窗（同一时间只开一个窗口，
                 // 系统框是叠上去的），填的是窗口自己的选项，不动首选项里别的字段。
                 DialogAction::PickFxVideoFfmpeg => {
                     state.fx_video_options.ffmpeg = path.to_string_lossy().into_owned();
                     state.file_dialog = None;
                     state.window = Some(WindowKind::FxVideoExport);
                 }
-                DialogAction::PickFxVideoOutDir => {
-                    // 目录选择器给的就是目录本身，和 PickControlDir 一样不取父目录。
-                    state.fx_video_options.out_dir = path.to_string_lossy().into_owned();
+                DialogAction::PickFxVideoSaveAs => {
+                    // 产物完整路径由用户在系统保存框里定的，界面不再拼目录 + 常量。
+                    // 到这里才算真的开始导出：取消那条路走 `DialogCancelled`，什么都不会写。
+                    state.fx_video_options.out_file = path.to_string_lossy().into_owned();
                     state.file_dialog = None;
                     state.window = Some(WindowKind::FxVideoExport);
+                    crate::fx_video::start(state);
                 }
                 DialogAction::ExportAudio => {
                     export_audio(state, &path);
@@ -3435,9 +3314,10 @@ fn open_nbs_at(state: &mut EditorState, path: &std::path::Path, backup: bool) {
             // 开着的那扇窗，所以要在 `replace_song` 前先记下来。
             let on_instruments = state.window == Some(WindowKind::Instruments);
             // 原版 `open_song_nbs.gml:50-53`：建实例压进 `songs[]` → `set_song` → `reset_add`，
-            // 也就是另开一个标签，不覆盖台前那首。视口、播放头、区间跟着新标签
-            // 那份出厂界面状态一起归零（用户要求 #131）。
-            state.open_tab(Document::with_song(song));
+            // 也就是另开一个标签，不覆盖台前那首。端口自加（2026-12-13）：那一格要是
+            // 从没动过的空白谱，就直接填进去、不再多一个标签。视口、播放头、区间跟着
+            // 出厂界面状态一起归零（用户要求 #131）。
+            state.park_song(song);
             if backup {
                 // 原版 :68-70：备份档不写最近列表，反而把 `changed` 标成 1（还原出来算未保存）。
                 state.doc.song.dirty = true;
@@ -3502,9 +3382,9 @@ fn import_schematic(state: &mut EditorState, path: &std::path::Path) {
             let n = info.added_notes;
             // 原版 `open_schematic.gml:13-15`：`reset_add()` → `array_push(songs,
             // create(obj_song))` → `set_song(最后一个)`，也就是另开一个标签，不覆盖
-            // 台前那首。视口、播放头、区间跟着新标签那份出厂界面状态一起归零
-            // （用户要求 #131）。
-            state.open_tab(Document::with_song(info.song));
+            // 台前那首。端口自加（2026-12-13）：台前是没动过的空白谱时填进那一格。
+            // 视口、播放头、区间跟着出厂界面状态一起归零（用户要求 #131）。
+            state.park_song(info.song);
             state.set_message(if crate::lang() == 1 {
                 format!("Schematic 导入完成：{n} 个音符，{inputs} 个输入")
             } else {
@@ -4534,6 +4414,10 @@ mod tests {
     /// 刀 1（用户要求 #131）：新建 / 打开都是「另开一个标签」，台前那首整份退回
     /// 自己的槽位。原版 `new_song.gml:2-5` 里的 `confirm()` 是注释掉的，所以台前
     /// 脏了也**不弹确认**——端口此前的「原地换歌 + 自建确认窗」是自加行为。
+    ///
+    /// 2026-12-13 之后「打开」这一半要先让台前那格不是空白：新建出来的那格是
+    /// 「没动过的空白」，会被开档直接填掉（见 `opening_a_file_fills_the_untouched_blank_tab`），
+    /// 这里要量的是「有内容时另开标签且从不问保存」，所以先敲一枚音符。
     #[test]
     fn new_and_open_push_a_new_tab_and_never_ask() {
         let _prefs = crate::isolate_prefs();
@@ -4560,6 +4444,8 @@ mod tests {
         assert!(state.modals.is_empty());
         assert_eq!(state.window, None);
 
+        // 新建那格先敲一枚音符，免得它被当成「没动过的空白」直接填掉。
+        state.doc.place_note_raw(2, 0, Note::new(0, 50));
         let file = std::env::temp_dir().join("nbs_rust_tab_open.nbs");
         let mut second = Song::new();
         second.set(9, 1, Note::new(3, 50));
@@ -4578,15 +4464,48 @@ mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
-    /// 欢迎窗 / 启动文件的 replace=1：先问第 1 个标签，取消后原曲与标签都保留。
+    /// 端口自加（2026-12-13）：开档落到「没动过的空白标签」时复用那一格，
+    /// 标签条不再多出一格，也不问保存。
     #[test]
-    fn replacing_first_tab_cancel_keeps_the_existing_song() {
+    fn opening_a_file_fills_the_untouched_blank_tab() {
         let _prefs = crate::isolate_prefs();
         let ctx = Context::default();
-        let new_path =
-            std::env::temp_dir().join(format!("replace_cancel_{}.nbs", std::process::id()));
+        let file = std::env::temp_dir().join(format!("blank_fill_{}.nbs", std::process::id()));
+        let _ = std::fs::remove_file(&file);
         nbs_core::nbs::save(
-            &new_path,
+            &file,
+            &quit_song(None, 10, 60),
+            nbs_core::nbs::NBS_VERSION,
+        )
+        .unwrap();
+        let mut state = state_with(Song::new());
+        let first = state.active_tab().unwrap();
+        let rev_before = state.doc.song.rev;
+        assert!(state.doc.is_untouched_blank(), "测试前提：靶子是一格空白");
+
+        dispatch(&mut state, Command::OpenPath(file.clone()), &ctx);
+        assert_eq!(state.store.len(), 1, "空白格要被用掉，不是再开一格");
+        assert_eq!(state.active_tab(), Some(first), "复用的是原来那个标签身份");
+        assert_eq!(state.doc.song.get(10, 0), Some(Note::new(0, 60)));
+        assert_eq!(state.doc.song.filename.as_deref(), Some(file.as_path()));
+        assert!(state.modals.is_empty(), "填空白格不该问保存");
+        assert!(
+            state.doc.song.rev > rev_before,
+            "换歌要推进 rev，否则缓存会把上一格的结论留给这一格"
+        );
+        assert_eq!(state.viewport.start_tick, 0, "视口跟着出厂状态归零");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// 台前那一格敲过音符 → 仍按原版另开标签，旧曲原地保留。
+    #[test]
+    fn opening_a_file_still_opens_a_new_tab_over_an_edited_song() {
+        let _prefs = crate::isolate_prefs();
+        let ctx = Context::default();
+        let file = std::env::temp_dir().join(format!("blank_keep_{}.nbs", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        nbs_core::nbs::save(
+            &file,
             &quit_song(None, 10, 60),
             nbs_core::nbs::NBS_VERSION,
         )
@@ -4594,187 +4513,119 @@ mod tests {
         let mut state = state_with(quit_song(None, 1, 45));
         let first = state.active_tab().unwrap();
 
-        dispatch(
-            &mut state,
-            Command::OpenReplacingFirst(Some(new_path.clone())),
-            &ctx,
+        dispatch(&mut state, Command::OpenPath(file.clone()), &ctx);
+        assert_eq!(state.store.len(), 2, "有内容的格子不该被吞掉");
+        assert_ne!(state.active_tab(), Some(first));
+        assert_eq!(state.doc.song.get(10, 0), Some(Note::new(0, 60)));
+        assert_eq!(
+            state.parked_doc(first).unwrap().song.get(1, 0),
+            Some(Note::new(0, 45)),
+            "原来那一首要留在它自己的标签上"
         );
-        assert_eq!(state.modals.items[0].buttons, ModalButtons::YesNoCancel);
-        assert_eq!(state.active_tab(), Some(first));
-        dispatch(&mut state, Command::CancelModal, &ctx);
-        assert!(state.pending_replace.is_none());
-        assert_eq!(state.store.len(), 1);
-        assert_eq!(state.active_tab(), Some(first));
-        assert_eq!(state.doc.song.get(1, 0), Some(Note::new(0, 45)));
-        assert!(state.doc.song.get(10, 0).is_none());
-        let _ = std::fs::remove_file(&new_path);
+        let _ = std::fs::remove_file(&file);
     }
 
-    /// 答「是」先存第 1 个标签，再关掉它并载入新标签；不补中间空标签。
+    /// 一个音符没敲、但改过 tempo 的格子不算空白。这条就是判据用撤销栈而不用
+    /// `song.dirty` 的理由：改元数据根本不置 dirty，光看 dirty 会把这种格子吞掉。
     #[test]
-    fn replacing_first_tab_yes_saves_then_loads_the_new_song() {
+    fn a_blank_tab_with_meta_edits_is_not_overwritten() {
         let _prefs = crate::isolate_prefs();
         let ctx = Context::default();
-        let dir = std::env::temp_dir();
-        let old_path = dir.join(format!("replace_old_{}.nbs", std::process::id()));
-        let new_path = dir.join(format!("replace_new_{}.nbs", std::process::id()));
-        let _ = std::fs::remove_file(&old_path);
+        let file = std::env::temp_dir().join(format!("blank_meta_{}.nbs", std::process::id()));
+        let _ = std::fs::remove_file(&file);
         nbs_core::nbs::save(
-            &new_path,
+            &file,
             &quit_song(None, 10, 60),
             nbs_core::nbs::NBS_VERSION,
         )
         .unwrap();
-        let mut state = state_with(quit_song(Some(old_path.clone()), 1, 45));
-        let old = state.active_tab().unwrap();
-
-        dispatch(
-            &mut state,
-            Command::OpenReplacingFirst(Some(new_path.clone())),
-            &ctx,
+        let mut state = state_with(Song::new());
+        state.doc.edit_meta(" tempo", |m| m.tempo = 15.0);
+        assert!(!state.doc.song.dirty, "前提：改元数据不置 dirty");
+        assert!(
+            !state.doc.is_untouched_blank(),
+            "前提：撤销栈把这一格判成「动过」"
         );
-        dispatch(&mut state, Command::AnswerModal(true), &ctx);
+
+        dispatch(&mut state, Command::OpenPath(file.clone()), &ctx);
+        assert_eq!(state.store.len(), 2, "配过速度的空白格要留着");
         assert_eq!(
-            nbs_core::nbs::load(&old_path).unwrap().get(1, 0),
+            state.parked_doc(state.store.order()[0]).unwrap().song.meta.tempo,
+            15.0
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// 台前那格动过、标签条里另有一格没动过的空白 → 填那格并切过去，标签数不变。
+    #[test]
+    fn opening_a_file_fills_a_pristine_blank_tab_in_the_background() {
+        let _prefs = crate::isolate_prefs();
+        let ctx = Context::default();
+        let file = std::env::temp_dir().join(format!("blank_parked_{}.nbs", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        nbs_core::nbs::save(
+            &file,
+            &quit_song(None, 10, 60),
+            nbs_core::nbs::NBS_VERSION,
+        )
+        .unwrap();
+        let mut state = state_with(quit_song(None, 1, 45));
+        let first = state.active_tab().unwrap();
+        let blank = state.push_tab(Song::new());
+
+        dispatch(&mut state, Command::OpenPath(file.clone()), &ctx);
+        assert_eq!(state.store.len(), 2, "有空白格可用就不许新增");
+        assert_eq!(state.active_tab(), Some(blank), "填完要切到那一格");
+        assert_eq!(state.doc.song.get(10, 0), Some(Note::new(0, 60)));
+        assert_eq!(
+            state.parked_doc(first).unwrap().song.get(1, 0),
             Some(Note::new(0, 45))
         );
-        assert!(state.pending_replace.is_none());
-        assert_eq!(state.store.len(), 1);
-        assert_ne!(state.active_tab(), Some(old));
-        assert_eq!(state.doc.song.get(10, 0), Some(Note::new(0, 60)));
-        assert!(state.doc.song.get(1, 0).is_none());
-        let _ = std::fs::remove_file(&old_path);
-        let _ = std::fs::remove_file(&new_path);
+        let _ = std::fs::remove_file(&file);
     }
 
-    /// 答「否」不保存旧曲，但仍按 replace=1 关掉首标签并载入新曲。
+    /// 开机那格的经典顺序：直接导 MIDI，用掉那一格（增强分支，落歌口同一条）。
     #[test]
-    fn replacing_first_tab_no_discards_and_loads() {
+    fn midi_import_fills_the_untouched_blank_tab() {
+        let _prefs = crate::isolate_prefs();
+        let _lock = crate::frame_lock();
+        let ctx = Context::default();
+        let mut state = state_with(Song::new());
+        let first = state.active_tab().unwrap();
+        load_midi_for_import(&mut state, enhanced_import_fixture(60), "fixture.mid".to_string());
+        state.midi_enhanced.enabled = true;
+
+        dispatch(&mut state, Command::MidiImportRun, &ctx);
+        assert_eq!(state.store.len(), 1, "导 MIDI 不该在空白格旁边再压一格");
+        assert_eq!(state.active_tab(), Some(first));
+        assert_eq!(state.doc.song.total_blocks, 2);
+    }
+
+    /// 欢迎窗那颗「打开歌曲」和菜单打开同一条路：选完文件直接填空白格。
+    /// 原先那套「替换首标签 + 保存确认」的命令家族整个删掉了（2026-12-13 拍板）。
+    #[test]
+    fn welcome_open_dialog_fills_the_blank_tab_without_asking() {
         let _prefs = crate::isolate_prefs();
         let ctx = Context::default();
-        let dir = std::env::temp_dir();
-        let old_path = dir.join(format!("replace_no_old_{}.nbs", std::process::id()));
-        let new_path = dir.join(format!("replace_no_new_{}.nbs", std::process::id()));
-        let _ = std::fs::remove_file(&old_path);
+        let file = std::env::temp_dir().join(format!("blank_greet_{}.nbs", std::process::id()));
+        let _ = std::fs::remove_file(&file);
         nbs_core::nbs::save(
-            &new_path,
+            &file,
             &quit_song(None, 10, 60),
             nbs_core::nbs::NBS_VERSION,
         )
         .unwrap();
-        let mut state = state_with(quit_song(Some(old_path.clone()), 1, 45));
-
-        dispatch(
-            &mut state,
-            Command::OpenReplacingFirst(Some(new_path.clone())),
-            &ctx,
-        );
-        dispatch(&mut state, Command::AnswerModal(false), &ctx);
-        assert!(!old_path.exists(), "答否不能写旧文件");
-        assert_eq!(state.store.len(), 1);
-        assert_eq!(state.doc.song.get(10, 0), Some(Note::new(0, 60)));
-        let _ = std::fs::remove_file(&new_path);
-    }
-
-    /// 首标签保存失败时，替换整条作废，不能把原曲关掉。
-    #[test]
-    fn replacing_first_tab_save_failure_keeps_the_old_tab() {
-        let _prefs = crate::isolate_prefs();
-        let ctx = Context::default();
-        let blocker = std::env::temp_dir().join(format!("replace_blocker_{}", std::process::id()));
-        std::fs::write(&blocker, b"not a directory").unwrap();
-        let new_path =
-            std::env::temp_dir().join(format!("replace_fail_new_{}.nbs", std::process::id()));
-        nbs_core::nbs::save(
-            &new_path,
-            &quit_song(None, 10, 60),
-            nbs_core::nbs::NBS_VERSION,
-        )
-        .unwrap();
-        let mut state = state_with(quit_song(Some(blocker.join("old.nbs")), 1, 45));
-        let old = state.active_tab().unwrap();
-
-        dispatch(
-            &mut state,
-            Command::OpenReplacingFirst(Some(new_path.clone())),
-            &ctx,
-        );
-        dispatch(&mut state, Command::AnswerModal(true), &ctx);
-        assert!(state.pending_replace.is_none());
-        assert_eq!(state.active_tab(), Some(old));
-        assert_eq!(state.store.len(), 1);
-        assert_eq!(state.doc.song.get(1, 0), Some(Note::new(0, 45)));
-        assert!(state
-            .message
-            .as_ref()
-            .is_some_and(|(m, _)| m.starts_with("保存失败")));
-        let _ = std::fs::remove_file(&blocker);
-        let _ = std::fs::remove_file(&new_path);
-    }
-
-    /// 欢迎窗打开框取消时还没碰首标签；确认文件后才进入 close_song(0,1) 的确认。
-    #[test]
-    fn replace_open_dialog_cancel_and_confirm_use_the_replace_flow() {
-        let _prefs = crate::isolate_prefs();
-        let ctx = Context::default();
-        let mut state = state_with(quit_song(None, 1, 45));
+        let mut state = state_with(Song::new());
         let first = state.active_tab().unwrap();
 
-        dispatch(&mut state, Command::OpenReplacingFirst(None), &ctx);
+        dispatch(&mut state, Command::Open, &ctx);
         assert_eq!(state.window, Some(WindowKind::FileOpen));
-        assert_eq!(
-            state.pending_replace.as_ref().map(|p| p.target),
-            Some(first)
-        );
-        dispatch(&mut state, Command::CloseWindow, &ctx);
-        assert!(state.pending_replace.is_none());
-        assert_eq!(state.active_tab(), Some(first));
+        dispatch(&mut state, Command::DialogConfirm(file.clone()), &ctx);
+        assert!(state.modals.is_empty(), "空白格不该问保存");
         assert_eq!(state.store.len(), 1);
-
-        let new_path =
-            std::env::temp_dir().join(format!("replace_dialog_{}.nbs", std::process::id()));
-        nbs_core::nbs::save(
-            &new_path,
-            &quit_song(None, 10, 60),
-            nbs_core::nbs::NBS_VERSION,
-        )
-        .unwrap();
-        dispatch(&mut state, Command::OpenReplacingFirst(None), &ctx);
-        dispatch(&mut state, Command::DialogConfirm(new_path.clone()), &ctx);
-        assert_eq!(state.modals.items.len(), 1, "选定文件后才问首标签");
-        dispatch(&mut state, Command::CancelModal, &ctx);
         assert_eq!(state.active_tab(), Some(first));
-        let _ = std::fs::remove_file(&new_path);
-    }
-
-    /// 多标签时 replace 仍针对第 1 个标签；取消后回到问之前台前那一首。
-    #[test]
-    fn replacing_first_tab_targets_index_zero_and_restores_the_active_tab() {
-        let _prefs = crate::isolate_prefs();
-        let ctx = Context::default();
-        let new_path =
-            std::env::temp_dir().join(format!("replace_multi_{}.nbs", std::process::id()));
-        nbs_core::nbs::save(
-            &new_path,
-            &quit_song(None, 10, 60),
-            nbs_core::nbs::NBS_VERSION,
-        )
-        .unwrap();
-        let mut state = state_with(quit_song(None, 1, 45));
-        let first = state.active_tab().unwrap();
-        let second = state.push_tab(quit_song(None, 2, 46));
-        assert!(state.switch_tab(second));
-
-        dispatch(
-            &mut state,
-            Command::OpenReplacingFirst(Some(new_path.clone())),
-            &ctx,
-        );
-        assert_eq!(state.active_tab(), Some(first));
-        dispatch(&mut state, Command::CancelModal, &ctx);
-        assert_eq!(state.active_tab(), Some(second));
-        assert_eq!(state.store.len(), 2);
-        let _ = std::fs::remove_file(&new_path);
+        assert_eq!(state.doc.song.get(10, 0), Some(Note::new(0, 60)));
+        let _ = std::fs::remove_file(&file);
     }
 
     /// 标签条右键「新文件」：插到指定标签后面并切过去，不是追加到末尾。
