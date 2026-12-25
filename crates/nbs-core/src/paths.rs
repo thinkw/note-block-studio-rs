@@ -17,8 +17,21 @@ pub const APP_DIR: &str = "nbs-rust";
 /// 和 [`APP_DIR`] 故意不同名——别在这里"顺手统一"，那会让已在跑的桥和编辑器找不着对方的文件。
 const FALLBACK_DIR: &str = ".nbs-rust";
 
+#[cfg(feature = "test-config")]
+static TEST_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Share the test directory with worker threads without mutating the environment.
+#[cfg(feature = "test-config")]
+pub fn set_test_config_dir(dir: PathBuf) {
+    assert_eq!(TEST_DIR.get_or_init(|| dir.clone()), &dir);
+}
+
 /// 本进程的配置文件目录。
 pub fn config_dir() -> PathBuf {
+    #[cfg(feature = "test-config")]
+    if let Some(dir) = TEST_DIR.get() {
+        return dir.clone();
+    }
     config_dir_from(|key| std::env::var(key).ok())
 }
 
@@ -49,7 +62,7 @@ mod tests {
     use super::*;
 
     /// 只给了表里写的键，其余当作没设。
-    fn env_of(pairs: &[(&str, &str)]) -> impl FnMut(&str) -> Option<String> {
+    fn env_of(pairs: &[(&str, &str)]) -> impl FnMut(&str) -> Option<String> + use<> {
         let map: std::collections::HashMap<String, String> = pairs
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))

@@ -18,7 +18,7 @@ struct MidiInCapsW {
 }
 
 #[link(name = "winmm")]
-extern "system" {
+unsafe extern "system" {
     fn midiInGetNumDevs() -> u32;
     fn midiInGetDevCapsW(devid: u32, caps: *mut MidiInCapsW, size: u32) -> u32;
     fn midiInOpen(

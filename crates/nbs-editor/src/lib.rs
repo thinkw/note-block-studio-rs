@@ -132,9 +132,9 @@ pub(crate) struct PrefsLock(
 /// 只是不想读写用户真配置的用例用。
 #[cfg(test)]
 pub(crate) fn scratch_prefs_dir() {
-    let dir = std::env::temp_dir().join("nbs-rust-test-prefs");
+    let dir = std::env::temp_dir().join(format!("nbs-rust-test-prefs-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
-    std::env::set_var("NBS_RUST_CONFIG_DIR", &dir);
+    nbs_core::paths::set_test_config_dir(dir);
 }
 
 /// 出厂值断言 / 不该写用户配置的测试都用它：指向一个空的配置目录，
@@ -147,7 +147,7 @@ pub(crate) fn isolate_prefs() -> PrefsLock {
     scratch_prefs_dir();
     let _ = std::fs::remove_file(
         std::env::temp_dir()
-            .join("nbs-rust-test-prefs")
+            .join(format!("nbs-rust-test-prefs-{}", std::process::id()))
             .join("prefs.json"),
     );
     PrefsLock(lock)
@@ -524,7 +524,6 @@ mod gui_export_tests {
     /// 找不到 ffmpeg 时不能假成功：报错，且不留下目标文件。
     #[test]
     fn missing_encoder_reports_truthfully() {
-        let saved = std::env::var("NBS_FFMPEG").ok();
         if nbs_io::audio_export::find_ffmpeg().is_some() {
             // 环境里有 ffmpeg，这条用例的前提不成立；让它可见地跳过而不是静默通过。
             eprintln!("跳过：本机找到 ffmpeg，无法验证「缺失编码器」分支");
@@ -548,9 +547,6 @@ mod gui_export_tests {
         );
         assert!(state.export_status.is_none(), "失败却写了成功状态");
         assert!(!out.exists(), "转码失败不应留下产物");
-        if let Some(v) = saved {
-            std::env::set_var("NBS_FFMPEG", v);
-        }
     }
 
     /// 「导出音频」窗口在每帧绘制里，探 ffmpeg 一帧只许一次：那是 spawn 一个子进程

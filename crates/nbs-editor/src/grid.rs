@@ -371,14 +371,14 @@ fn player_dragbar(
         );
         p.circle_filled(knob, 10.0, Color32::WHITE);
         p.circle_filled(knob, 5.0, th.accent);
-    } else if let Some(bank) = state.icons.bank() {
+    } else { match state.icons.bank() { Some(bank) => {
         // 经典主题的手柄是 `spr_icons` 第 9 帧（draw_dragbar 内 draw_sprite(..., 9, ...)）。
         bank.icon_glyph(
             p,
             knob - Vec2::new(12.0, 11.0),
             crate::icons::frame::DRAG_KNOB,
         );
-    }
+    } _ => {}}}
     let track = Rect::from_min_size(pos2(x - 3.0, y - 2.0), Vec2::new(len + 6.0, 6.0 + h - 2.0));
     let hot = Rect::from_center_size(knob, Vec2::splat(13.0));
     let resp = ui.interact(

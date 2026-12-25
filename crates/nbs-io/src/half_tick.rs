@@ -581,7 +581,7 @@ pub fn export(song: &Song, path: &Path, opts: &HalfTickOptions) -> Result<HalfTi
 fn write_litematic(song: &Song, schem: &SpongeSchematic, path: &Path) -> Result<(), String> {
     let name = doc_name(song);
     let doc = crate::litematic::Litematic {
-        gen: crate::litematic::Generation::Modern,
+        r#gen: crate::litematic::Generation::Modern,
         data_version: Some(schem.data_version()),
         name: name.clone(),
         author: song.meta.author.clone(),

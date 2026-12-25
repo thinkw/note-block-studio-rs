@@ -363,7 +363,7 @@ fn set_swap_interval(on: bool) -> bool {
     type SwapIntervalFn = unsafe extern "system" fn(i32) -> i32;
 
     #[link(name = "opengl32")]
-    extern "system" {
+    unsafe extern "system" {
         fn wglGetProcAddress(name: *const i8) -> *const c_void;
     }
 
@@ -973,7 +973,7 @@ mod tests {
     }
 
     /// 只认一个键的假环境：其它键一律「没设过」，和 `std::env::var` 报 `Err` 同口径。
-    fn env_with(value: Option<&str>) -> impl Fn(&str) -> Option<String> {
+    fn env_with(value: Option<&str>) -> impl Fn(&str) -> Option<String> + use<> {
         let value = value.map(str::to_string);
         move |key| {
             (key == "NBS_RUST_CONTROL")

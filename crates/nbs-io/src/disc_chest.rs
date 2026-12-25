@@ -816,7 +816,7 @@ fn build(song: &Song, opts: &DiscChestOptions) -> Result<(Litematic, DiscChestRe
     }
 
     let mut doc = Litematic {
-        gen: opts.machine.generation(),
+        r#gen: opts.machine.generation(),
         data_version: None,
         name: song_name(song),
         author: song.meta.author.clone(),
@@ -1188,7 +1188,7 @@ mod tests {
         assert_eq!(rep.notes_kept, 2);
         assert!(rep.lines().iter().any(|l| l.contains("20") && (l.contains("custom") || l.contains("自定义"))));
         // 10 t/s 的目标版本是 1.20.4，箱内物品走旧写法。
-        assert_eq!(doc.gen, Generation::Legacy);
+        assert_eq!(doc.r#gen, Generation::Legacy);
     }
 
     #[test]

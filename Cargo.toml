@@ -12,7 +12,7 @@ members = [
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 # GUI 与音频同步依赖要求 Rust 1.95。
 rust-version = "1.95"
 license = "AGPL-3.0-only"

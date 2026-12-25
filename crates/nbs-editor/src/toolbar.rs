@@ -799,7 +799,7 @@ pub fn show_toolbar(state: &mut EditorState, ui: &mut Ui) {
 /// 原版 `draw_icon` 序列。`state` / `ui` / `bar` 分开传，避免闭包借用打架。
 fn sequence(state: &mut EditorState, ui: &mut Ui, bar: &mut Bar, rw: f32) {
     macro_rules! draw {
-        ($index:expr, $tip:expr, $locked:expr, $pressed:expr) => {{
+        ($index:expr_2021, $tip:expr_2021, $locked:expr_2021, $pressed:expr_2021) => {{
             let hit = bar.icon(ui, $index, $tip, $locked, $pressed);
             if bar.overflows(rw) {
                 return;
@@ -807,7 +807,7 @@ fn sequence(state: &mut EditorState, ui: &mut Ui, bar: &mut Bar, rw: f32) {
             hit
         }};
         // 段尾（原版 `xx += 25 + 4`）
-        ($index:expr, $tip:expr, $locked:expr, $pressed:expr, end) => {{
+        ($index:expr_2021, $tip:expr_2021, $locked:expr_2021, $pressed:expr_2021, end) => {{
             let hit = bar.icon_end(ui, $index, $tip, $locked, $pressed);
             if bar.overflows(rw) {
                 return;

@@ -308,7 +308,7 @@ fn parse_state(key: &str) -> State {
 /// 一整份投影文件。
 #[derive(Clone, Debug)]
 pub struct Litematic {
-    pub gen: Generation,
+    pub r#gen: Generation,
     /// 覆盖 `MinecraftDataVersion`。`None` 时用 `gen` 自带的那个；
     /// 从 sponge 网格转来的机器要跟着 sponge 的 `DataVersion`，两种格式才说同一套状态。
     pub data_version: Option<i32>,
@@ -372,9 +372,9 @@ pub fn write(doc: &Litematic) -> Result<Vec<u8>, String> {
     }
     let mut n = Nbt::default();
     n.compound("");
-    n.int("Version", doc.gen.version());
+    n.int("Version", doc.r#gen.version());
     n.int("SubVersion", 1);
-    n.int("MinecraftDataVersion", doc.data_version.unwrap_or_else(|| doc.gen.data_version()));
+    n.int("MinecraftDataVersion", doc.data_version.unwrap_or_else(|| doc.r#gen.data_version()));
 
     let (emin, emax) = doc.enclosing();
     n.compound("Metadata");
@@ -447,7 +447,7 @@ pub fn write(doc: &Litematic) -> Result<Vec<u8>, String> {
             n.int("z", chest.at[2]);
             n.list("Items", chest.boxes.len() as i32, 10);
             for (slot, box_items) in chest.boxes.iter().enumerate() {
-                write_shulker(&mut n, doc.gen, slot as u8, box_items);
+                write_shulker(&mut n, doc.r#gen, slot as u8, box_items);
             }
             n.end(); // TileEntity 元素
         }
@@ -479,8 +479,8 @@ pub fn write(doc: &Litematic) -> Result<Vec<u8>, String> {
 }
 
 /// 一格里挂的一只潜影盒：盒本身占一个 `Slot`，里面装的才是唱片与填充物。
-fn write_shulker(n: &mut Nbt, gen: Generation, slot: u8, items: &[Item]) {
-    match gen {
+fn write_shulker(n: &mut Nbt, r#gen: Generation, slot: u8, items: &[Item]) {
+    match r#gen {
         Generation::Modern => {
             n.string("id", "minecraft:shulker_box");
             n.int("count", 1);
@@ -550,7 +550,7 @@ mod tests {
     }
 
     /// 一份两区域、一只双箱的样例：一个子区域有内容，另一个只有空气也要写得出。
-    fn sample(gen: Generation) -> Litematic {
+    fn sample(r#gen: Generation) -> Litematic {
         let mut main = Region::new("module", [0, 64, 0], [2, 1, 2]);
         main.put(1, 0, 0, &State::new("minecraft:note_block"));
         main.chest(
@@ -570,7 +570,7 @@ mod tests {
         let mut empty = Region::new("module", [0, 64, 64], [1, 1, 1]);
         empty.put(0, 0, 0, &State::new("minecraft:air"));
         Litematic {
-            gen,
+            r#gen,
             data_version: None,
             name: "sample".to_string(),
             author: "nbs-rs".to_string(),
@@ -580,8 +580,8 @@ mod tests {
         }
     }
 
-    fn write_doc(gen: Generation) -> Value {
-        parse(&inflate(&write(&sample(gen)).unwrap())).unwrap()
+    fn write_doc(r#gen: Generation) -> Value {
+        parse(&inflate(&write(&sample(r#gen)).unwrap())).unwrap()
     }
 
     fn region<'a>(root: &'a Value, name: &str) -> &'a Value {
@@ -594,8 +594,8 @@ mod tests {
     }
 
     /// 一只潜影盒里装的物品，按世代取各自的存放位置。
-    fn inner(shulker: &Value, gen: Generation) -> Vec<Value> {
-        let list = match gen {
+    fn inner(shulker: &Value, r#gen: Generation) -> Vec<Value> {
+        let list = match r#gen {
             Generation::Modern => shulker
                 .get("components")
                 .unwrap()
@@ -613,15 +613,15 @@ mod tests {
     }
 
     /// 盒内某件物品的数量：26.1 藏在 `item.count`，1.20.4 直接是 `Count`。
-    fn inner_count(entry: &Value, gen: Generation) -> Option<i64> {
-        match gen {
+    fn inner_count(entry: &Value, r#gen: Generation) -> Option<i64> {
+        match r#gen {
             Generation::Modern => entry.get("item")?.get("count")?.as_i32().map(i64::from),
             Generation::Legacy => entry.get("Count")?.as_i8().map(i64::from),
         }
     }
 
-    fn inner_id(entry: &Value, gen: Generation) -> Option<&str> {
-        match gen {
+    fn inner_id(entry: &Value, r#gen: Generation) -> Option<&str> {
+        match r#gen {
             Generation::Modern => entry.get("item")?.get("id")?.as_str(),
             Generation::Legacy => entry.get("id")?.as_str(),
         }
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn an_empty_document_is_refused() {
         let doc = Litematic {
-            gen: Generation::Modern,
+            r#gen: Generation::Modern,
             data_version: None,
             name: "x".to_string(),
             author: String::new(),
@@ -846,15 +846,15 @@ mod tests {
 
     #[test]
     fn both_generation_labels_and_hints_are_filled_in() {
-        for gen in Generation::ALL {
-            assert!(!gen.label().is_empty());
-            assert!(!gen.hint().is_empty());
+        for r#gen in Generation::ALL {
+            assert!(!r#gen.label().is_empty());
+            assert!(!r#gen.hint().is_empty());
         }
         assert_eq!(Generation::default(), Generation::Modern);
     }
 
     /// 20Hz 直轨的机器是 sponge 网格，投影这一档要能整张搬过来：palette、逐格下标、命令方块。
-    fn bridged(gen: Generation) -> (Litematic, crate::sponge::SpongeSchematic) {
+    fn bridged(r#gen: Generation) -> (Litematic, crate::sponge::SpongeSchematic) {
         let mut sch = SpongeSchematic::new(2, 3, 1).unwrap();
         let at = crate::sponge::Pos::new(1, 0, 2);
         sch.set(at, "minecraft:command_block[facing=south,conditional=false]")
@@ -863,7 +863,7 @@ mod tests {
         sch.entity(BlockEntity::command(at, "/tp @p ~ ~3.7 ~-1 0 0"))
             .unwrap();
         let doc = Litematic {
-            gen,
+            r#gen,
             data_version: Some(sch.data_version()),
             name: "rail".to_string(),
             author: String::new(),
