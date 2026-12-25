@@ -58,13 +58,13 @@ slotmap = "1.1.1"
 winapi = { version = "0.3.9", features = ["winuser"] }
 # MCP 桥接（crates/nbs-mcp）专用：编辑器那侧一行都不引。
 # server 特性自带 schemars + transport-async-rw；stdio 要显式加 transport-io。
-rmcp = { version = "3", default-features = false, features = [
+rmcp = { version = "3.17.0", default-features = false, features = [
     "base64",
     "macros",
     "server",
     "transport-io",
 ] }
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1.55.0", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync"] }
 schemars = "1"
 # 外部生态接入（两条新导出样式）。许可：nbs-fractal 是 AGPL-3.0-or-later，
 # 本仓 AGPL-3.0-only 的接收方可取 3.0，方向合规；rsnbs / litematica 是 MIT OR Apache-2.0。
