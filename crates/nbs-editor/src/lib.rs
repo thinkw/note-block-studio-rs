@@ -6088,11 +6088,14 @@ mod gui_encoder_tests {
     #[test]
     #[ignore = "需要 ffmpeg：设置 NBS_FFMPEG 或把它放进 PATH"]
     fn gui_encodes_flac_and_removes_the_temp_wav() {
+        let _prefs = isolate_prefs();
+        let _lang = LangGuard::set(1);
         let ffmpeg = nbs_io::audio_export::find_ffmpeg()
             .expect("未找到 ffmpeg：设置 NBS_FFMPEG 或放进 PATH 后再跑本用例");
         let ctx = egui::Context::default();
         let mut state = EditorState::for_test();
         state.theme.apply(&ctx);
+        state.prefs.language = 1;
         state.prefs.export_format = "FLAC".into();
         state.prefs.export_sample_rate = 44100;
         state.prefs.export_channels = 2;
