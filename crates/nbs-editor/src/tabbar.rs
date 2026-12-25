@@ -128,7 +128,7 @@ pub fn show(state: &mut EditorState, ctx: &egui::Context) {
         return;
     };
     let th = state.theme.clone();
-    let rw = ctx.screen_rect().width();
+    let rw = ctx.content_rect().width();
     let span = span(rw, count);
     let elapsed = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
     let mut finished_drag = false;
@@ -225,7 +225,7 @@ pub fn show(state: &mut EditorState, ctx: &egui::Context) {
     }
 
     let area = Rect::from_min_size(pos2(0.0, 24.0), Vec2::new(rw, 34.0));
-    egui::Area::new(Id::new("nbs_song_tabs"))
+    egui::Area::new(Id::unique("nbs_song_tabs"))
         .order(egui::Order::Middle)
         .fixed_pos(area.min)
         .default_size(area.size())
@@ -287,10 +287,10 @@ pub fn show(state: &mut EditorState, ctx: &egui::Context) {
                     pos2(tab.x + span - close_inset, close_y),
                     Vec2::new(close_width, close_height),
                 );
-                let tab_resp = ui.interact(tab_rect, Id::new(("songtab", tab.id)), Sense::click());
+                let tab_resp = ui.interact(tab_rect, Id::unique(("songtab", tab.id)), Sense::click());
                 let close_resp = ui.interact(
                     close_rect,
-                    Id::new(("songtab-close", tab.id)),
+                    Id::unique(("songtab-close", tab.id)),
                     Sense::click(),
                 );
                 let hover = tab_resp.hovered() && input_open;
@@ -371,7 +371,7 @@ pub fn show(state: &mut EditorState, ctx: &egui::Context) {
                     24.0 + 5.0 * (th.kind == ThemeKind::Fluent) as i32 as f32,
                 ),
             );
-            let new_resp = ui.interact(new_rect, Id::new("songtab-new"), Sense::click());
+            let new_resp = ui.interact(new_rect, Id::unique("songtab-new"), Sense::click());
             let new_hover = new_resp.hovered() && input_open;
             draw_new(&bank, &p, &th, new_x, new_hover);
             if input_open && new_resp.clicked() {
@@ -604,8 +604,8 @@ pub fn drag_shield(state: &EditorState, ctx: &egui::Context) {
     if !state.tab_drag.is_some_and(|d| d.dragging) {
         return;
     }
-    let screen = ctx.screen_rect();
-    egui::Area::new(Id::new("nbs_songtab_drag_shield"))
+    let screen = ctx.content_rect();
+    egui::Area::new(Id::unique("nbs_songtab_drag_shield"))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .default_size(screen.size())
@@ -627,7 +627,7 @@ fn show_menu(state: &mut EditorState, ctx: &egui::Context) {
     let index = state.store.index_of(menu.id).unwrap_or(0);
     let mut chosen = None;
     let response = egui::Window::new("Song tab")
-        .id(Id::new("nbs_songtab_menu"))
+        .id(Id::unique("nbs_songtab_menu"))
         .title_bar(false)
         .resizable(false)
         .fixed_pos(menu.pos)
@@ -701,7 +701,7 @@ mod tests {
         assert_eq!(span(10.0, 4), 1.0);
     }
 
-    fn ui_frame(state: &mut EditorState) -> egui::Context {
+    fn ui_frame(state: &mut EditorState) -> (egui::Context, Id) {
         let ctx = egui::Context::default();
         state.theme.apply(&ctx);
         crate::fonts::warm_up(&ctx);
@@ -713,17 +713,19 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        let mut scope = Id::NULL;
+        let _ = crate::test_frame(&ctx, input, |ctx| {
+            scope = ctx.scope_id();
             let _lock = crate::frame_lock();
             crate::show(ctx, state);
         });
-        ctx
+        (ctx, scope)
     }
 
-    fn panel_rect(ctx: &egui::Context, id: &str) -> egui::Rect {
-        egui::containers::panel::PanelState::load(ctx, Id::new(id))
+    fn panel_rect(ctx: &egui::Context, scope: Id, id: &str) -> egui::Rect {
+        egui::containers::panel::PanelState::load(ctx, scope.with(id))
             .unwrap_or_else(|| panic!("面板 {id} 这帧没画"))
-            .rect
+            .outer_rect
     }
 
     /// 标签条与窗口标题同源（2026-12-23 拍板）：写歌内名字，带后缀的文件名不再上标签条。
@@ -774,7 +776,7 @@ mod tests {
         state.window = None;
         state.theme.apply(&ctx);
         // 全局延迟钉到一小时：只有即时通道能在这条下还弹出全名。
-        ctx.style_mut(|s| s.interaction.tooltip_delay = 3600.0);
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 3600.0);
         crate::fonts::warm_up(&ctx);
         state.icons.ensure(&ctx);
 
@@ -802,7 +804,7 @@ mod tests {
                 ..Default::default()
             };
             input.events = events;
-            let out = ctx.run(input, |ctx| {
+            let out = crate::test_frame(&ctx, input, |ctx| {
                 let _lock = crate::frame_lock();
                 crate::show(ctx, state);
             });
@@ -877,27 +879,27 @@ mod tests {
         let mut state = EditorState::for_test();
 
         // 单标签：没有让位条，工具栏贴着菜单栏。
-        let ctx = ui_frame(&mut state);
+        let (ctx, scope) = ui_frame(&mut state);
         assert!(
-            egui::containers::panel::PanelState::load(&ctx, Id::new("nbs_tabspace")).is_none(),
+            egui::containers::panel::PanelState::load(&ctx, scope.with("nbs_tabspace")).is_none(),
             "单标签不该有让位面板"
         );
-        assert_eq!(panel_rect(&ctx, "nbs_toolbar").min.y, 20.0);
+        assert_eq!(panel_rect(&ctx, scope, "nbs_toolbar").min.y, 20.0);
 
         // 两标签：菜单栏 0..20，让位条 20..60，工具栏 60..94；
         // 标签条画在让位条上，下缘不碰工具栏。
         state.push_tab(nbs_core::model::Song::new());
         let offset = height(&state);
         assert_eq!(offset, 40.0);
-        let ctx = ui_frame(&mut state);
-        let space = panel_rect(&ctx, "nbs_tabspace");
+        let (ctx, scope) = ui_frame(&mut state);
+        let space = panel_rect(&ctx, scope, "nbs_tabspace");
         assert_eq!(space.min.y, 20.0);
         assert!((space.height() - offset).abs() < 0.5);
-        let toolbar = panel_rect(&ctx, "nbs_toolbar");
+        let toolbar = panel_rect(&ctx, scope, "nbs_toolbar");
         assert_eq!(toolbar.min.y, 20.0 + offset);
         assert_eq!(toolbar.height(), 34.0);
         let tabs = ctx
-            .memory(|m| m.area_rect(Id::new("nbs_song_tabs")))
+            .memory(|m| m.area_rect(Id::unique("nbs_song_tabs")))
             .expect("两标签时标签条 Area 必须存在");
         assert_eq!(tabs.min.y, 24.0);
         assert!(

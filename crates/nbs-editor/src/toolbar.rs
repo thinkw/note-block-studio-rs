@@ -84,22 +84,20 @@ impl Bar {
 
 pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
     // `menubar_open_end` 进函数时是上一帧帧末的结论，也就是「本帧开始时下拉开着吗」。
-    // 收菜单那一下的判定就在本帧的某个 `menu_button` 里（egui 的 `stationary_interaction`
-    // 拿原始输入比 `area_contains`），只认帧末会让闸门同一帧就落下——画布和琴键
-    // 恰好漏掉这次点击（用例 `a_dismiss_click_on_the_canvas_only_closes_the_menu` 实测到）。
-    // 所以闸门取「开始时开着 或 结束时仍开着」；关掉之后下一帧两侧都是 false，不粘住。
+    // 菜单关闭当帧仍需挡住底层控件，直到所有面板都处理完输入。
     let open_at_frame_start = state.menubar_open_end;
-    egui::menu::bar(ui, |ui| {
+    let mut menus = Vec::with_capacity(4);
+    egui::MenuBar::new().ui(ui, |ui| {
         // 标签和条目名照原版 control_draw.gml 的 `if (language != 1)` 英文分支；
         // 移植版自己加的条目（PNG 谱面 / 自动备份 / 清空所有音符）没有
         // 原版文案，英文按字面直译。
         // 播放器档位的 File 菜单是原版 `filep`（control_draw.gml:1715/1810）：
         // 只读——打开 / 最近 / 导入 / 退出，三条导入分别是 MIDI、Schematic、背景图片。
         if state.player {
-            ui.menu_button(tr("File", "文件"), |ui| {
+            let menu = ui.menu_button(tr("File", "文件"), |ui| {
                 if ui.button(tr("Open song...", "打开歌曲……")).clicked() {
                     state.emit(Command::Open);
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.menu_button(tr("Recent songs...", "最近歌曲……"), |ui| {
                     if state.recent_files.is_empty() {
@@ -110,7 +108,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         let text = path.path.to_string_lossy().into_owned();
                         if ui.button(&text).clicked() {
                             state.emit(Command::OpenPath(path.path));
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                     if !state.recent_files.is_empty()
@@ -119,7 +117,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                             .clicked()
                     {
                         state.emit(Command::ClearRecent);
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
                 ui.separator();
@@ -128,7 +126,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     .clicked()
                 {
                     state.emit(Command::OpenDialog(crate::state::DialogAction::ImportMidi));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr("Import from schematic...", "从 Schematic 文件导入……"))
@@ -137,7 +135,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     state.emit(Command::OpenDialog(
                         crate::state::DialogAction::ImportSchematic,
                     ));
-                    ui.close_menu();
+                    ui.close();
                 }
                 // 原版 `filep` 菜单的第 12 项（control_draw.gml:1715/1810）。
                 if ui
@@ -147,37 +145,38 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     state.emit(Command::OpenDialog(
                         crate::state::DialogAction::ImportBackground,
                     ));
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button(tr("Exit", "退出")).clicked() {
                     state.emit(Command::Exit);
-                    ui.close_menu();
+                    ui.close();
                 }
             });
+            menus.push(egui::Popup::default_response_id(&menu.response));
         } else {
-            ui.menu_button(tr("File", "文件"), |ui| {
+            let menu = ui.menu_button(tr("File", "文件"), |ui| {
                 if ui.button(tr("New song  Ctrl+N", "新建  Ctrl+N")).clicked() {
                     state.emit(Command::New);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr("Open song...  Ctrl+O", "打开  Ctrl+O"))
                     .clicked()
                 {
                     state.emit(Command::Open);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button(tr("Save song  Ctrl+S", "保存  Ctrl+S")).clicked() {
                     state.emit(Command::Save);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr("Save song as a new file...", "另存为"))
                     .clicked()
                 {
                     state.emit(Command::SaveAs);
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 ui.menu_button(tr("Recent songs...", "最近打开"), |ui| {
@@ -189,7 +188,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         let text = path.path.to_string_lossy().into_owned();
                         if ui.button(&text).clicked() {
                             state.emit(Command::OpenPath(path.path));
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                     // 原版编辑器菜单里也有这条（control_draw.gml:1698 的
@@ -200,18 +199,18 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                             .clicked()
                     {
                         state.emit(Command::ClearRecent);
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
                 ui.separator();
                 ui.menu_button(tr("Import...", "导入"), |ui| {
                     if ui.button(tr("Audio to MIDI / preview…", "音频转 MIDI／预览…")).clicked() {
                         state.emit(Command::ShowWindow(WindowKind::Transcription));
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button(tr("MIDI...", "从 MIDI 导入…")).clicked() {
                         state.emit(Command::OpenDialog(crate::state::DialogAction::ImportMidi));
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .button(tr("Schematic...", "从 Schematic 导入…"))
@@ -220,13 +219,13 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         state.emit(Command::OpenDialog(
                             crate::state::DialogAction::ImportSchematic,
                         ));
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button(tr("Pattern...", "导入片段 (.nbp)…")).clicked() {
                         state.emit(Command::OpenDialog(
                             crate::state::DialogAction::ImportPattern,
                         ));
-                        ui.close_menu();
+                        ui.close();
                     }
                     // 原版 v3.12 的「导入」子菜单顺序：片段 / MIDI 文件 / 参考音频 / 背景图片
                     // （`control_draw.gml:1706` 与中文版 `:1801`）。参考音频行只在加载之后才
@@ -235,28 +234,28 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         state.emit(Command::OpenDialog(
                             crate::state::DialogAction::LoadReference,
                         ));
-                        ui.close_menu();
+                        ui.close();
                     }
                     // 原版「导入」子菜单的最后一项（control_draw.gml:1705/1801）。
                     if ui.button(tr("Background image...", "背景图片……")).clicked() {
                         state.emit(Command::OpenDialog(
                             crate::state::DialogAction::ImportBackground,
                         ));
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
                 ui.menu_button(tr("Export...", "导出"), |ui| {
                     if ui.button(tr("Audio track...", "音频轨道…")).clicked() {
                         state.emit(Command::ShowWindow(WindowKind::AudioExport));
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button(tr("MIDI...", "MIDI…")).clicked() {
                         state.emit(Command::OpenDialog(crate::state::DialogAction::ExportMidi));
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button(tr("PNG sheet...", "PNG 谱面…")).clicked() {
                         state.emit(Command::ShowWindow(WindowKind::PngExport));
-                        ui.close_menu();
+                        ui.close();
                     }
                     // 端口自加（用户要求「把这版导出做成界面」）：特效导成透明背景视频。
                     if ui
@@ -264,22 +263,22 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         .clicked()
                     {
                         state.emit(Command::ShowWindow(WindowKind::FxVideoExport));
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button(tr("Schematic...", "Minecraft 原理图…")).clicked() {
                         state.emit(Command::OpenSchematicExport);
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .button(tr("Track schematic...", "直轨结构......"))
                         .clicked()
                     {
                         state.emit(Command::OpenTrackExport);
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button(tr("Data pack...", "Minecraft 数据包…")).clicked() {
                         state.emit(Command::ShowWindow(WindowKind::DatapackExport));
-                        ui.close_menu();
+                        ui.close();
                     }
                     // 端口自加：MAESTRO 音乐机的节目单（.schem），要在已建好的机体里才出声。
                     if ui
@@ -287,7 +286,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         .clicked()
                     {
                         state.emit(Command::OpenMaestroExport);
-                        ui.close_menu();
+                        ui.close();
                     }
                     // 端口自加：nbs-fractal 的机体投影（.litematic），只有红石线几何，
                     // 时钟和电源都得自己接；超 15 格的线会在导出报告里点名。
@@ -296,7 +295,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         .clicked()
                     {
                         state.emit(Command::OpenFractalExport);
-                        ui.close_menu();
+                        ui.close();
                     }
                     // 端口自加：自家 20Hz 单程直轨（.schem），两条 10Hz 臂相差 1gt。
                     if ui
@@ -304,7 +303,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         .clicked()
                     {
                         state.emit(Command::OpenHalfTickExport);
-                        ui.close_menu();
+                        ui.close();
                     }
                     // 端口自加：唱片工坊那一档的编码唱片数据箱（.litematic），只有箱子，
                     // 要贴在已建好的机体里才出声。
@@ -313,37 +312,38 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                         .clicked()
                     {
                         state.emit(Command::OpenDiscChestExport);
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button(tr("Pattern...", "片段 (.nbp)…")).clicked() {
                         state.emit(Command::OpenDialog(
                             crate::state::DialogAction::ExportPattern,
                         ));
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
                 if ui.button(tr("Save options...", "保存选项…")).clicked() {
                     state.emit(Command::OpenSaveOptions);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr("Restore unsaved files...", "自动保存 / 备份…"))
                     .clicked()
                 {
                     state.emit(Command::ShowWindow(WindowKind::Autosaves));
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button(tr("Clear all notes", "清空所有音符")).clicked() {
                     state.emit(Command::ClearSong);
-                    ui.close_menu();
+                    ui.close();
                 }
             });
+            menus.push(egui::Popup::default_response_id(&menu.response));
         }
 
         // 原版 `if (!isplayer) if (draw_tab("Edit"))`：播放器连页签都不画。
         if !state.player {
-            ui.menu_button(tr("Edit", "编辑"), |ui| {
+            let menu = ui.menu_button(tr("Edit", "编辑"), |ui| {
                 let undo = state
                     .doc
                     .history
@@ -362,32 +362,32 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     .clicked()
                 {
                     state.emit(Command::Undo);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(format!("{}: {redo}  Ctrl+Y", tr("Redo", "重做")))
                     .clicked()
                 {
                     state.emit(Command::Redo);
-                    ui.close_menu();
+                    ui.close();
                 }
                 history_submenu(state, ui);
                 ui.separator();
                 if ui.button(tr("Copy  Ctrl+C", "复制  Ctrl+C")).clicked() {
                     state.emit(Command::Copy);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button(tr("Cut  Ctrl+X", "剪切  Ctrl+X")).clicked() {
                     state.emit(Command::Cut);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button(tr("Paste  Ctrl+V", "粘贴  Ctrl+V")).clicked() {
                     state.emit(Command::Paste);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button(tr("Delete  Delete", "删除  Delete")).clicked() {
                     state.emit(Command::Delete);
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 if ui
@@ -395,18 +395,18 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     .clicked()
                 {
                     state.emit(Command::SelectAll);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button(tr("Deselect all", "取消选择")).clicked() {
                     state.emit(Command::Deselect);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr("Invert selection  Ctrl+I", "反选  Ctrl+I"))
                     .clicked()
                 {
                     state.emit(Command::InvertSelection);
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 // 原版右键菜单里模式操作（升/降调）和「更改音色」「Macros...」都带
@@ -425,7 +425,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     let label = format!("{}  {}", tr(en, zh), mode_action_hotkey(slot));
                     if ui.add_enabled(has_sel, egui::Button::new(&label)).clicked() {
                         state.emit(Command::ModeAction(slot));
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 ui.separator();
@@ -451,21 +451,22 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     });
                 });
             });
+            menus.push(egui::Popup::default_response_id(&menu.response));
         }
 
         // 原版 `settingsp`（control_draw.gml:1780/1875）：播放器只剩
         // 歌曲信息 / 歌曲数据 / 首选项。
         if state.player {
-            ui.menu_button(tr("Settings", "设置"), |ui| {
+            let menu = ui.menu_button(tr("Settings", "设置"), |ui| {
                 if ui.button(tr("Song info...", "歌曲信息……")).clicked() {
                     // 原版 `menu_click.gml:374`：播放器档位的 `settingsp` 开的是
                     // `w_songinfo`（无按钮、点任意处关闭），和编辑器那条不是一个变体。
                     state.emit(Command::ShowWindow(WindowKind::SongInfo));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button(tr("Song stats...", "歌曲数据……")).clicked() {
                     state.emit(Command::ShowWindow(WindowKind::Statistics));
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 if ui
@@ -473,13 +474,14 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     .clicked()
                 {
                     state.emit(Command::ShowWindow(WindowKind::Preferences));
-                    ui.close_menu();
+                    ui.close();
                 }
             });
+            menus.push(egui::Popup::default_response_id(&menu.response));
         } else {
             // 原版「设置」标签：音色列表 + 音色设置 / 歌曲信息 / 属性。显示选项与主题
             // 在原版里属于首选项窗口，这里也不再单列「视图」菜单。
-            ui.menu_button(tr("Settings", "设置"), |ui| {
+            let menu = ui.menu_button(tr("Settings", "设置"), |ui| {
                 let names = state.instrument_list();
                 ui.menu_button(tr("Instrument", "音色"), |ui| {
                     egui::ScrollArea::vertical()
@@ -501,7 +503,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     .clicked()
                 {
                     state.emit(Command::ShowWindow(WindowKind::Instruments));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr(
@@ -511,21 +513,21 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     .clicked()
                 {
                     state.emit(Command::OpenSoundImport);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button(tr("Song info...", "歌曲信息…")).clicked() {
                     // 原版 `menu_click.gml:197`：编辑器档位的这条开的是带按钮的
                     // `w_songinfoedit`，不是打开文件时自动弹的那一版。
                     state.emit(Command::ShowWindow(WindowKind::SongInfoEdit));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button(tr("Song properties...", "歌曲属性…")).clicked() {
                     state.emit(Command::ShowWindow(WindowKind::Properties));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button(tr("Song stats...", "歌曲统计…")).clicked() {
                     state.emit(Command::ShowWindow(WindowKind::Statistics));
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 if ui
@@ -533,7 +535,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     .clicked()
                 {
                     state.emit(Command::ShowWindow(WindowKind::AudioSettings));
-                    ui.close_menu();
+                    ui.close();
                 }
                 // 原版设置菜单（control_draw.gml:1779/1874）在这条分隔线后是
                 // 「MIDI 设备管理器」，再往后才是首选项。
@@ -542,7 +544,7 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     .clicked()
                 {
                     state.emit(Command::ShowWindow(WindowKind::MidiDevices));
-                    ui.close_menu();
+                    ui.close();
                 }
                 // 播放特效同样是我们自己加的一扇，放在首选项之前。
                 if ui
@@ -550,49 +552,47 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
                     .clicked()
                 {
                     state.emit(Command::ShowWindow(WindowKind::PlaybackEffects));
-                    ui.close_menu();
+                    ui.close();
                 }
                 // 原版这一格往后就是首选项了；外部控制是我们自己加的一页，
                 // 排在它前面，因为它是「这台机器要不要留通路」那一类决定。
                 if ui.button(control_menu_label(state)).clicked() {
                     state.emit(Command::ShowWindow(WindowKind::ExternalControl));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr("Preferences...  Ctrl+P", "首选项…  Ctrl+P"))
                     .clicked()
                 {
                     state.emit(Command::ShowWindow(WindowKind::Preferences));
-                    ui.close_menu();
+                    ui.close();
                 }
             });
+            menus.push(egui::Popup::default_response_id(&menu.response));
         }
 
-        ui.menu_button(tr("Help", "帮助"), |ui| {
+        let menu = ui.menu_button(tr("Help", "帮助"), |ui| {
             if ui
                 .button(tr("Shortcut list  F1", "快捷键一览  F1"))
                 .clicked()
             {
                 state.emit(Command::ShowWindow(WindowKind::Shortcuts));
-                ui.close_menu();
+                ui.close();
             }
             // 原版帮助菜单倒数第二条（`control_draw.gml:1783/1878` 的
             // `Changelist...` / 「更新历史......」），点的就是 `window = w_changelist`。
             if ui.button(tr("Changelist...", "更新历史…")).clicked() {
                 state.emit(Command::ShowWindow(WindowKind::Changelist));
-                ui.close_menu();
+                ui.close();
             }
             if ui.button(tr("About...", "关于…")).clicked() {
                 state.emit(Command::ShowWindow(WindowKind::About));
-                ui.close_menu();
+                ui.close();
             }
         });
+        menus.push(egui::Popup::default_response_id(&menu.response));
         // 原版 `window += w_menu`（show_menu_ext.gml:21）：下拉一开，全局输入闸门就抬起来。
-        // egui 自己维护这条 bar 的开合状态，存在 bar 的 id 下（`menu_button` 里的
-        // `bar_id = ui.id()`），这里在闭包末尾读一次就是本帧结束时的结论。
-        // 两层 Deref：`BarState` → `MenuRootManager` → `Option<MenuRoot>`，`None` 即没开。
-        let bar = egui::menu::BarState::load(ui.ctx(), ui.id());
-        state.menubar_open_end = (&**bar).is_some();
+        state.menubar_open_end = menus.into_iter().any(|id| egui::Popup::is_id_open(ui.ctx(), id));
         state.menubar_open = open_at_frame_start || state.menubar_open_end;
     });
 }
@@ -677,7 +677,7 @@ fn history_submenu(state: &mut EditorState, ui: &mut Ui) {
             let label = format!("{}{}. {text}", if current { "● " } else { "" }, index + 1);
             if ui.add_enabled(!current, egui::Button::new(label)).clicked() {
                 state.emit(Command::HistoryJump(index + 1));
-                ui.close_menu();
+                ui.close();
             }
         }
         if len > HISTORY_ROWS {
@@ -1150,13 +1150,13 @@ fn player_center_buttons(
     bank: Arc<Bank>,
     th: &Theme,
 ) -> (bool, bool) {
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let center = screen.center();
     let y = center.y + 50.0;
     let playing = state.is_playing();
     let loop_on = state.doc.song.meta.loop_enabled;
     let mut held = (false, false);
-    egui::Area::new(Id::new("player-center-buttons"))
+    egui::Area::new(Id::unique("player-center-buttons"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ui.ctx(), |ui| {
@@ -1322,17 +1322,17 @@ fn draw_insbox_open(
     );
     let ctx = ui.ctx();
     // 原版 `window = w_insbox`：展开期间网格不接输入，点哪儿都只用来收回。
-    let clicked_away = egui::Area::new(Id::new("insbox_blocker"))
+    let clicked_away = egui::Area::new(Id::unique("insbox_blocker"))
         .order(egui::Order::Foreground)
         .fixed_pos(Pos2::ZERO)
         .show(ctx, |ui| {
-            ui.allocate_rect(ctx.screen_rect(), Sense::click())
+            ui.allocate_rect(ctx.content_rect(), Sense::click())
                 .clicked()
         })
         .inner;
     let first_custom = nbs_core::model::FIRST_CUSTOM_INDEX;
     let mut chosen: Option<usize> = None;
-    egui::Area::new(Id::new("insbox_grid"))
+    egui::Area::new(Id::unique("insbox_grid"))
         .order(egui::Order::Foreground)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
@@ -1459,7 +1459,7 @@ fn master_bar(state: &EditorState, ui: &mut Ui, bar: &Bar, len: f32) -> Option<f
         let hot = Rect::from_center_size(knob, Vec2::splat(13.0));
         let resp = ui.interact(
             track.union(hot),
-            Id::new("master_volume"),
+            Id::unique("master_volume"),
             Sense::click_and_drag(),
         );
         if resp.dragged() || resp.clicked() {
@@ -1468,7 +1468,7 @@ fn master_bar(state: &EditorState, ui: &mut Ui, bar: &Bar, len: f32) -> Option<f
             }
         }
         if resp.hovered() {
-            let wheel = ui.input(|i| i.raw_scroll_delta.y);
+            let wheel = ui.input(|i| crate::wheel_delta(i).y);
             if wheel != 0.0 {
                 out = Some((value + wheel.signum() * 0.02).clamp(0.0, 1.0));
             }
@@ -1488,7 +1488,7 @@ fn master_bar(state: &EditorState, ui: &mut Ui, bar: &Bar, len: f32) -> Option<f
 fn output_picker(state: &mut EditorState, ui: &mut Ui, bar: &Bar, w: f32) {
     const H: f32 = 20.0;
     let rect = Rect::from_min_size(pos2(bar.x, bar.y + 5.0), Vec2::new(w, H));
-    let resp = ui.interact(rect, Id::new("output_device_box"), Sense::click());
+    let resp = ui.interact(rect, Id::unique("output_device_box"), Sense::click());
     if resp.clicked() {
         state.output_menu = !state.output_menu;
         if state.output_menu {
@@ -1635,7 +1635,7 @@ fn compat_cluster(state: &mut EditorState, ui: &mut Ui, bar: &Bar, compat: u8, a
     let resp = ui
         .interact(
             hot,
-            Id::new("compat_badge"),
+            Id::unique("compat_badge"),
             if clickable {
                 Sense::click()
             } else {
@@ -1656,7 +1656,7 @@ fn compat_cluster(state: &mut EditorState, ui: &mut Ui, bar: &Bar, compat: u8, a
 
 /// 精灵图缺失时的兜底：顺序和功能完全一样，只是画成文字按钮。
 fn show_toolbar_text(state: &mut EditorState, ui: &mut Ui) {
-    egui::menu::bar(ui, |ui| {
+    egui::MenuBar::new().ui(ui, |ui| {
         if ui.button(tr("New song", "新文件")).clicked() {
             state.emit(Command::New);
         }

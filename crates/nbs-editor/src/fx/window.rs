@@ -297,7 +297,7 @@ impl FxWindowShared {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.close_requested.store(true, Ordering::Release);
         }
-        if class == ViewportClass::Embedded {
+        if class == ViewportClass::EmbeddedWindow {
             egui::Window::new(crate::tr("Playback effects", "播放特效")).show(ctx, |ui| {
                 ui.label(crate::tr(
                     "This backend cannot create a native floating window.",
@@ -307,7 +307,7 @@ impl FxWindowShared {
             return;
         }
 
-        let area = ctx.screen_rect();
+        let area = ctx.content_rect();
         if area.width() <= 0.0 || area.height() <= 0.0 {
             ctx.request_repaint();
             return;

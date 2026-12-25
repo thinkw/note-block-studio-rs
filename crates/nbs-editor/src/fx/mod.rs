@@ -453,7 +453,7 @@ impl FxStack {
         if self.frame.is_empty() {
             return;
         }
-        let p = ctx.layer_painter(LayerId::new(Order::Background, Id::new("nbs_fx_overlay")));
+        let p = ctx.layer_painter(LayerId::new(Order::Background, Id::unique("nbs_fx_overlay")));
         stage::paint(&p, &self.frame, self.opacity);
     }
 

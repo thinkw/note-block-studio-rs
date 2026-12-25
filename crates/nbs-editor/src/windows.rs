@@ -28,7 +28,7 @@ pub fn show_windows(state: &mut EditorState, ctx: &Context) {
         // 原版 `draw_window(x1, y1, x1 + 700, y1 + 430)`（draw_window_greeting.gml:38）
         // 只画边框不写标题，欢迎窗不要标题栏。
         egui::Window::new("Note Block Studio")
-            .id(egui::Id::new("nbs_win_Greeting"))
+            .id(egui::Id::unique("nbs_win_Greeting"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -115,7 +115,7 @@ pub fn show_windows(state: &mut EditorState, ctx: &Context) {
         _ => 360.0,
     };
     egui::Window::new(title)
-        .id(egui::Id::new(format!("nbs_win_{kind:?}")))
+        .id(egui::Id::unique(format!("nbs_win_{kind:?}")))
         .open(&mut open)
         .collapsible(false)
         .resizable(!matches!(
@@ -222,7 +222,7 @@ pub fn show_windows(state: &mut EditorState, ctx: &Context) {
 /// 会让滚动条每帧闪一次。
 fn scroll_body(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     // 150px 留给标题带、窗框边距和任务栏：夹在这里，窗底还在屏幕内，叉才点得到。
-    let max = (ui.ctx().screen_rect().height() - 150.0).max(240.0);
+    let max = (ui.ctx().content_rect().height() - 150.0).max(240.0);
     // 作用域带窗 id，所以每一扇各记各的。
     let key = ui.make_persistent_id("nbs_body_scroll");
     if ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
@@ -263,7 +263,7 @@ fn escape_pressed(state: &EditorState, ctx: &Context) -> bool {
     if state.menubar_open || state.context_menu.is_some() || state.tab_menu.is_some() {
         return false;
     }
-    !ctx.memory(|m| m.focused().is_some() || m.any_popup_open())
+    !ctx.memory(|m| m.focused().is_some()) && !egui::Popup::is_any_open(ctx)
 }
 
 /// 原版的 `message()` / `question()` / `message_yesnocancel()`：一次一个，答完才轮到
@@ -277,7 +277,7 @@ fn show_modal(state: &mut EditorState, ctx: &Context, escape: bool) {
     let mut cancel = false;
     let mut open = true;
     egui::Window::new(modal.title)
-        .id(egui::Id::new("nbs_modal"))
+        .id(egui::Id::unique("nbs_modal"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -456,7 +456,7 @@ fn greet_link(
     let rect = Rect::from_min_size(egui::pos2(center_x - w / 2.0, y), Vec2::new(w, 12.0));
     let resp = ui.interact(
         rect,
-        Id::new(("greet-link", center_x as i32, y as i32)),
+        Id::unique(("greet-link", center_x as i32, y as i32)),
         Sense::click(),
     );
     let color = if th.kind == ThemeKind::Fluent {
@@ -824,7 +824,7 @@ fn greeting(state: &mut EditorState, ui: &mut Ui) {
             let (resp, m) = greet_hit(
                 ui,
                 Rect::from_min_size(at, Vec2::new(224.0, 32.0)),
-                Id::new("greet-create"),
+                Id::unique("greet-create"),
             );
             let pressed = m == 2;
             if let Some(bk) = &bank {
@@ -852,7 +852,7 @@ fn greeting(state: &mut EditorState, ui: &mut Ui) {
         let (resp, m) = greet_hit(
             ui,
             Rect::from_min_size(at, Vec2::new(224.0, 32.0)),
-            Id::new("greet-open"),
+            Id::unique("greet-open"),
         );
         let pressed = m == 2;
         if let Some(bk) = &bank {
@@ -891,7 +891,7 @@ fn greeting(state: &mut EditorState, ui: &mut Ui) {
         let (resp, m) = greet_hit(
             ui,
             Rect::from_min_size(at, Vec2::new(320.0, 16.0)),
-            Id::new(("greet-recent", i)),
+            Id::unique(("greet-recent", i)),
         );
         let pressed = m == 2;
         if let Some(bk) = &bank {
@@ -954,7 +954,7 @@ fn greeting(state: &mut EditorState, ui: &mut Ui) {
         let (resp, m) = greet_hit(
             ui,
             Rect::from_min_size(at, Vec2::new(336.0, 32.0)),
-            Id::new("greet-world"),
+            Id::unique("greet-world"),
         );
         let pressed = m == 2;
         if let Some(bk) = &bank {
@@ -1007,7 +1007,7 @@ fn greeting(state: &mut EditorState, ui: &mut Ui) {
         let (resp, m) = greet_hit(
             ui,
             Rect::from_min_size(at, Vec2::new(224.0, 32.0)),
-            Id::new("greet-midi"),
+            Id::unique("greet-midi"),
         );
         let pressed = m == 2;
         if let Some(bk) = &bank {
@@ -1062,7 +1062,7 @@ fn donate_banner_window(state: &mut EditorState, ctx: &Context) {
     let mut close = false;
     let mut open_page = false;
     egui::Window::new("donate")
-        .id(egui::Id::new("nbs_donate_banner"))
+        .id(egui::Id::unique("nbs_donate_banner"))
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
@@ -1075,8 +1075,8 @@ fn donate_banner_window(state: &mut EditorState, ctx: &Context) {
             let p = ui.painter().clone();
             let x_rect = Rect::from_min_size(o + Vec2::new(120.0, 3.0), Vec2::new(16.0, 16.0));
             let banner = Rect::from_min_size(o, Vec2::new(150.0, 120.0));
-            let (rx, _) = greet_hit(ui, x_rect, Id::new("donate_x"));
-            let (rb, _) = greet_hit(ui, banner, Id::new("donate_badge"));
+            let (rx, _) = greet_hit(ui, x_rect, Id::unique("donate_x"));
+            let (rb, _) = greet_hit(ui, banner, Id::unique("donate_badge"));
             let rx = rx.on_hover_cursor(CursorIcon::PointingHand);
             let rb = rb.on_hover_cursor(CursorIcon::PointingHand);
             if let Some(bk) = state.icons.bank() {
@@ -1863,7 +1863,7 @@ fn prefs_interface(
     if state.theme.kind == ThemeKind::Fluent {
         let at = pg.row(160.0, 98.0);
         let box_rect = Rect::from_min_size(at - Vec2::splat(2.0), Vec2::new(17.0, 17.0));
-        let (resp, click) = pg.hit(box_rect, Id::new("accent-click"), false);
+        let (resp, click) = pg.hit(box_rect, Id::unique("accent-click"), false);
         let resp = resp.on_hover_text(tr(
             "Click to change the theme's accent color.",
             "点击更改此主题的主题色。",
@@ -2467,7 +2467,7 @@ fn prefs_playback(state: &mut EditorState, pg: &mut Page, out_at: &mut Pos2) {
     let opened = pg
         .hit(
             pg.row_rect(40.0, 392.0, 340.0, 412.0),
-            Id::new("prefs_output_box"),
+            Id::unique("prefs_output_box"),
             false,
         )
         .0
@@ -2843,7 +2843,7 @@ fn external_control_window(state: &mut EditorState, ui: &mut Ui) {
                 Some(path) => {
                     ui.label(RichText::new(tr("Discovery file:", "发现文件：")).small().weak());
                     // 可选中：排查「IDE 配好了却连不上」要把这一整串抄去和 IDE 那边的 --config-dir 比。
-                    ui.add(egui::SelectableLabel::new(
+                    ui.add(egui::Button::selectable(
                         false,
                         RichText::new(path).small(),
                     ));
@@ -2953,7 +2953,7 @@ fn external_control_window(state: &mut EditorState, ui: &mut Ui) {
     let mut remove: Option<usize> = None;
     for (i, dir) in dirs.iter().enumerate() {
         ui.horizontal(|ui| {
-            ui.add(egui::SelectableLabel::new(false, dir.as_str()));
+            ui.add(egui::Button::selectable(false, dir.as_str()));
             if ui.button(tr("Remove", "移除")).clicked() {
                 remove = Some(i);
             }
@@ -3287,7 +3287,7 @@ impl<'a> Page<'a> {
         let rect = Rect::from_min_size(at, Vec2::new(w, h));
         let on = self
             .ui
-            .interact(rect, Id::new(("textarea-hover", salt)), Sense::hover())
+            .interact(rect, Id::unique(("textarea-hover", salt)), Sense::hover())
             .hovered();
         let p = self.ui.painter().clone();
         let fill = if self.fluent {
@@ -3314,7 +3314,7 @@ impl<'a> Page<'a> {
             edit,
             egui::TextEdit::singleline(buf)
                 .hint_text(hint)
-                .frame(false)
+                .frame(egui::Frame::NONE)
                 .margin(egui::Margin::ZERO)
                 .font(FontId::proportional(PREFS_FONT)),
         );
@@ -3377,7 +3377,7 @@ impl<'a> Page<'a> {
                 (2.0, 18.0)
             };
             let rect = Rect::from_min_size(self.at(b, base + hy), Vec2::new(tw + 12.0, hh));
-            let resp = self.ui.interact(rect, Id::new(("tabs", i)), Sense::click());
+            let resp = self.ui.interact(rect, Id::unique(("tabs", i)), Sense::click());
             let sel = i as u8 == tab;
             // 原版选中页签的文字比未选中高两像素（`y1 + 28` 对 `y1 + 30`）。
             let ty = match (self.fluent, sel) {
@@ -3465,7 +3465,7 @@ impl<'a> Page<'a> {
         lock: bool,
     ) -> bool {
         let tw = self.measure(label, PREFS_FONT);
-        let id = Id::new(("prefs-check", x as i32, n as i32, label));
+        let id = Id::unique(("prefs-check", x as i32, n as i32, label));
         if !self.fluent {
             return self.legacy_check(x, n, on, label, lock, tw);
         }
@@ -3600,7 +3600,7 @@ impl<'a> Page<'a> {
     /// 其余主题退回原生单选框。
     fn radio(&mut self, x: f32, n: f32, on: bool, label: &str, tip: &str, lock: bool) -> bool {
         let tw = self.measure(label, PREFS_FONT);
-        let id = Id::new(("prefs-radio", x as i32, n as i32, label));
+        let id = Id::unique(("prefs-radio", x as i32, n as i32, label));
         if !self.fluent {
             return self.legacy_radio(x, n, on, label, lock);
         }
@@ -3687,7 +3687,7 @@ impl<'a> Page<'a> {
         lock: bool,
         secondary: bool,
     ) -> bool {
-        let id = Id::new(("prefs-btn", x as i32, n as i32, label));
+        let id = Id::unique(("prefs-btn", x as i32, n as i32, label));
         if !self.fluent {
             return self.legacy_row(x, n, w, id, lock, |ui| {
                 ui.add_sized(
@@ -3766,7 +3766,7 @@ impl<'a> Page<'a> {
         let sense = if lock { Sense::hover() } else { Sense::drag() };
         let resp = self
             .ui
-            .interact(rect, Id::new(("prefs-drag", x as i32, n as i32)), sense)
+            .interact(rect, Id::unique(("prefs-drag", x as i32, n as i32)), sense)
             .on_hover_cursor(CursorIcon::ResizeNorth);
         // 原版 `draw_dragvalue` 没有 `popup_set_window`，这类行就是没有提示。
         let resp = if tip.is_empty() {
@@ -3801,7 +3801,7 @@ impl<'a> Page<'a> {
         // 不占用布局」的入口；`put` 要求闭包控件，会改掉命中区的 id 语义。
         #[allow(deprecated)]
         {
-            let id = Id::new(("prefs-tip", x as i32, n as i32, tip));
+            let id = Id::unique(("prefs-tip", x as i32, n as i32, tip));
             self.ui
                 .interact(rect, id, Sense::hover())
                 .on_hover_text(tip);
@@ -3871,7 +3871,7 @@ impl<'a> Page<'a> {
     ) -> bool {
         let rect = Rect::from_min_size(self.row(x, n), Vec2::new(w, 20.0));
         self.ui
-            .allocate_new_ui(UiBuilder::new().id_salt(id).max_rect(rect), |ui| {
+            .scope_builder(UiBuilder::new().id_salt(id).max_rect(rect), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.add_enabled_ui(!lock, |ui| add(ui)).inner
             })
@@ -3879,7 +3879,7 @@ impl<'a> Page<'a> {
     }
 
     fn legacy_check(&mut self, x: f32, n: f32, on: bool, label: &str, lock: bool, tw: f32) -> bool {
-        let id = Id::new(("prefs-check", x as i32, n as i32, label));
+        let id = Id::unique(("prefs-check", x as i32, n as i32, label));
         self.legacy_row(x, n, 18.0 + tw + 8.0, id, lock, |ui| {
             let mut v = on;
             ui.checkbox(&mut v, RichText::new(label).size(PREFS_FONT))
@@ -3888,7 +3888,7 @@ impl<'a> Page<'a> {
     }
 
     fn legacy_radio(&mut self, x: f32, n: f32, on: bool, label: &str, lock: bool) -> bool {
-        let id = Id::new(("prefs-radio", x as i32, n as i32, label));
+        let id = Id::unique(("prefs-radio", x as i32, n as i32, label));
         self.legacy_row(
             x,
             n - 3.0,
@@ -4039,8 +4039,8 @@ fn set_accent_window(state: &mut EditorState, ui: &mut Ui) {
     // :44-73：两块判定区各认一条，按下落在哪块就认死那块，滑出判定区也继续按那块算，
     // 松手才清零；两块都没沾上是 `nocdrag`，什么都不做。egui 的 `Sense::drag` 只有
     // 「按下 originating 的那个控件才拖得动」这一种语义，跟原版完全对得上。
-    let hs = pg.ui.interact(sq, Id::new("accent-hs"), Sense::drag());
-    let vv = pg.ui.interact(bar, Id::new("accent-v"), Sense::drag());
+    let hs = pg.ui.interact(sq, Id::unique("accent-hs"), Sense::drag());
+    let vv = pg.ui.interact(bar, Id::unique("accent-v"), Sense::drag());
     if let Some(pt) = pg.ui.input(|i| i.pointer.interact_pos()) {
         if hs.dragged() {
             // :46-47 那两串的括号展开后就是「夹进方块再换算」：色相看横向，饱和看纵向取反。
@@ -4359,7 +4359,7 @@ fn list_scrollbar(
     let ink = pg.ink();
     for (down, dy) in [(false, 0.0), (true, track + 16.0)] {
         let rect = Rect::from_min_size(pg.row(x, n + dy), Vec2::new(DRAW_W, 16.0));
-        let (resp, _) = pg.hit(rect, Id::new((id, "sb-btn", dy as i32)), locked);
+        let (resp, _) = pg.hit(rect, Id::unique((id, "sb-btn", dy as i32)), locked);
         let c = rect.center();
         let pts = if down {
             vec![
@@ -4394,7 +4394,7 @@ fn list_scrollbar(
             continue;
         }
         let rect = Rect::from_min_size(pg.row(x, y), Vec2::new(DRAW_W, h));
-        let (resp, _) = pg.hit(rect, Id::new((id, "sb-track", above)), false);
+        let (resp, _) = pg.hit(rect, Id::unique((id, "sb-track", above)), false);
         if resp.clicked() {
             *scroll = (*scroll + if above { -slots } else { slots }).clamp(0.0, max_scroll);
         }
@@ -4404,7 +4404,7 @@ fn list_scrollbar(
         let grip = Rect::from_min_size(pg.row(x, n + 16.0 + bpos), Vec2::new(DRAW_W, bwh));
         let resp = pg
             .ui
-            .interact(grip, Id::new((id, "sb-thumb")), Sense::drag());
+            .interact(grip, Id::unique((id, "sb-thumb")), Sense::drag());
         if resp.dragged() {
             *scroll =
                 (*scroll + resp.drag_delta().y / (track / total as f32)).clamp(0.0, max_scroll);
@@ -4416,9 +4416,9 @@ fn list_scrollbar(
     let zone = Rect::from_min_size(pg.row(x, n), Vec2::new(DRAW_W, track + 32.0));
     let hover = pg
         .ui
-        .interact(zone, Id::new((id, "sb-wheel")), Sense::hover());
+        .interact(zone, Id::unique((id, "sb-wheel")), Sense::hover());
     if hover.hovered() {
-        let d = pg.ui.input(|i| i.raw_scroll_delta.y);
+        let d = pg.ui.input(|i| crate::wheel_delta(i).y);
         if d != 0.0 {
             *scroll = (*scroll - d).clamp(0.0, max_scroll);
         }
@@ -6359,7 +6359,7 @@ fn sound_import_window(state: &mut EditorState, ui: &mut Ui) {
                     if ui
                         .add_enabled(
                             !combo_locked,
-                            egui::SelectableLabel::new(select == i, label),
+                            egui::Button::selectable(select == i, label),
                         )
                         .clicked()
                     {
@@ -7346,7 +7346,7 @@ fn midi_scrollbar(pg: &mut Page, n: f32, total: usize, scroll: &mut f32) {
     let ink = pg.ink();
     for (down, dy) in [(false, 0.0), (true, TRACK + 16.0)] {
         let rect = Rect::from_min_size(pg.row(x, n + dy), Vec2::new(16.0, 16.0));
-        let (resp, _) = pg.hit(rect, Id::new(("midi-sb-btn", n as i32, dy as i32)), locked);
+        let (resp, _) = pg.hit(rect, Id::unique(("midi-sb-btn", n as i32, dy as i32)), locked);
         let c = rect.center();
         let pts = if down {
             vec![
@@ -7381,7 +7381,7 @@ fn midi_scrollbar(pg: &mut Page, n: f32, total: usize, scroll: &mut f32) {
             continue;
         }
         let rect = Rect::from_min_size(pg.row(x, y), Vec2::new(16.0, h));
-        let (resp, _) = pg.hit(rect, Id::new(("midi-sb-track", n as i32, above)), false);
+        let (resp, _) = pg.hit(rect, Id::unique(("midi-sb-track", n as i32, above)), false);
         if resp.clicked() {
             *scroll = (*scroll + if above { -slots } else { slots }).clamp(0.0, max_scroll);
         }
@@ -7391,7 +7391,7 @@ fn midi_scrollbar(pg: &mut Page, n: f32, total: usize, scroll: &mut f32) {
         let grip = Rect::from_min_size(pg.row(x, n + 16.0 + bpos), Vec2::new(16.0, bwh));
         let resp = pg
             .ui
-            .interact(grip, Id::new(("midi-sb-thumb", n as i32)), Sense::drag());
+            .interact(grip, Id::unique(("midi-sb-thumb", n as i32)), Sense::drag());
         if resp.dragged() {
             *scroll =
                 (*scroll + resp.drag_delta().y / (TRACK / total as f32)).clamp(0.0, max_scroll);
@@ -7403,9 +7403,9 @@ fn midi_scrollbar(pg: &mut Page, n: f32, total: usize, scroll: &mut f32) {
     let zone = Rect::from_min_size(pg.row(x, n), Vec2::new(17.0, TRACK + 32.0));
     let hover = pg
         .ui
-        .interact(zone, Id::new(("midi-sb-wheel", n as i32)), Sense::hover());
+        .interact(zone, Id::unique(("midi-sb-wheel", n as i32)), Sense::hover());
     if hover.hovered() {
-        let d = pg.ui.input(|i| i.raw_scroll_delta.y);
+        let d = pg.ui.input(|i| crate::wheel_delta(i).y);
         if d != 0.0 {
             *scroll = (*scroll - d).clamp(0.0, max_scroll);
         }
@@ -7477,7 +7477,7 @@ fn midi_row_ins(pg: &mut Page, ctx: &mut MidiCtx, b: usize, a: usize) {
                 pg.row(midi_col_end(cols, 3), n_box),
                 Vec2::new(cols[3].0 - 20.0, MIDI_ROW_H),
             ),
-            Id::new(("midi-ins-play", b)),
+            Id::unique(("midi-ins-play", b)),
             false,
         );
         pg.text(pg.row(midi_col_x(cols, 3), n), &shown, PREFS_FONT, pg.ink());
@@ -7545,7 +7545,7 @@ fn midi_row_perc(pg: &mut Page, ctx: &mut MidiCtx, b: usize, a: usize) {
         let shown = pg.truncate(name, cols[2].0 - 20.0);
         let (resp, _) = pg.hit(
             midi_preview_rect(pg, cols, 2, a, dy),
-            Id::new(("midi-perc-play", b)),
+            Id::unique(("midi-perc-play", b)),
             false,
         );
         pg.text(pg.row(midi_col_x(cols, 2), n), &shown, PREFS_FONT, pg.ink());
@@ -7924,7 +7924,7 @@ fn midi_menu_rows(
     for (i, it) in items.iter().enumerate() {
         let top = org.y + 3.0 + i as f32 * 22.0;
         let hit = Rect::from_min_size(egui::pos2(org.x + 3.0, top), Vec2::new(wid - 5.0, 22.0));
-        let resp = ui.interact(hit, Id::new((id, i)), Sense::click());
+        let resp = ui.interact(hit, Id::unique((id, i)), Sense::click());
         if resp.hovered() {
             // 原版：悬停到哪一行就先把更深的菜单收掉，那一行是标题再把它展开。
             *open = it.is_head().then_some(i);
@@ -8047,8 +8047,8 @@ fn midi_popup(
     bank: Option<&crate::icons::Bank>,
 ) -> (Option<i16>, bool) {
     let ctx = ui.ctx();
-    let screen = ctx.screen_rect();
-    let dismissed = egui::Area::new(Id::new((id, "blocker")))
+    let screen = ctx.content_rect();
+    let dismissed = egui::Area::new(Id::unique((id, "blocker")))
         .order(egui::Order::Foreground)
         .fixed_pos(Pos2::ZERO)
         .show(ctx, |ui| ui.allocate_rect(screen, Sense::click()).clicked())
@@ -8084,7 +8084,7 @@ fn midi_popup(
     let pos = Pos2::new(x, y.max(0.0));
 
     let mut picked = None;
-    egui::Area::new(Id::new(id))
+    egui::Area::new(Id::unique(id))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
@@ -8104,7 +8104,7 @@ fn midi_popup(
         if k.y + kh > screen.max.y {
             k.y = (screen.max.y - kh).max(0.0);
         }
-        egui::Area::new(Id::new((id, "sub")))
+        egui::Area::new(Id::unique((id, "sub")))
             .order(egui::Order::Foreground)
             .fixed_pos(k)
             .show(ctx, |ui| {
@@ -8481,7 +8481,7 @@ fn block_menu(
                             );
                             if ui.selectable_label(*m == current, text).clicked() {
                                 out = Some(*m);
-                                ui.memory_mut(|m| m.close_popup());
+                                egui::Popup::close_all(ui.ctx());
                             }
                         }
                     }
@@ -9830,7 +9830,7 @@ fn minecraft_compat_window(state: &mut EditorState, ui: &mut Ui) {
         let rect = Rect::from_min_size(pg.row(b, 78.0), Vec2::new(tw + 12.0, 18.0));
         if pg
             .ui
-            .interact(rect, Id::new(("mc-tab", i)), Sense::click())
+            .interact(rect, Id::unique(("mc-tab", i)), Sense::click())
             .clicked()
         {
             nsel = i as u8;
@@ -10234,7 +10234,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(esc, |ctx| {
+        let _ = crate::test_frame(&ctx, esc, |ctx| {
             assert!(escape_pressed(&state, ctx), "空场上这一下归窗口");
             state.menubar_open = true;
             assert!(!escape_pressed(&state, ctx), "顶栏菜单开着：先收菜单");
@@ -10246,9 +10246,9 @@ mod tests {
             });
             assert!(!escape_pressed(&state, ctx), "右键菜单开着：先收右键菜单");
             state.context_menu = None;
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("nbs_fake_textedit")));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("nbs_fake_textedit")));
             assert!(!escape_pressed(&state, ctx), "控件拿着焦点：先还给控件");
-            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("nbs_fake_textedit")));
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("nbs_fake_textedit")));
             assert!(escape_pressed(&state, ctx), "焦点交还之后窗口才接得住");
         });
     }

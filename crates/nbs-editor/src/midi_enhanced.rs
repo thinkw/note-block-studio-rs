@@ -108,7 +108,7 @@ fn range_name(mode: RangeMode) -> &'static str {
     }
 }
 
-fn instrument_choice(ui: &mut Ui, id: impl std::hash::Hash, value: &mut Option<u8>) -> bool {
+fn instrument_choice(ui: &mut Ui, id: impl egui::AsIdSalt, value: &mut Option<u8>) -> bool {
     let before = *value;
     ComboBox::from_id_salt(id)
         .width(126.0)
@@ -161,7 +161,7 @@ pub(crate) fn show(
     let before = (options.clone(), enhanced.clone());
     let mut recommend = false;
     let mut action = None;
-    let max_height = (ui.ctx().screen_rect().height() - 210.0).clamp(200.0, 570.0);
+    let max_height = (ui.ctx().content_rect().height() - 210.0).clamp(200.0, 570.0);
     egui::ScrollArea::vertical()
         .id_salt("enhanced_midi_options")
         .max_height(max_height)
@@ -463,7 +463,7 @@ mod tests {
 
         fn frame(&mut self, events: Vec<Event>) -> (FullOutput, Option<Command>) {
             let mut command = None;
-            let output = self.context.run(
+            let output = crate::test_frame(&self.context,
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 900.0))),
                     events,

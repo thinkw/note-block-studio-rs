@@ -296,7 +296,7 @@ impl Theme {
         let mut style = Style::default();
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = egui::vec2(8.0, 3.0);
-        ctx.set_style(style);
+        ctx.set_global_style(style);
 
         let mut visuals = if self.dark {
             Visuals::dark()

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use egui::{Event, ViewportCommand};
+use egui::{ViewportCommand};
 use nbs_editor::{commands::Command, EditorState, WindowKind};
 use nbs_io::midi::{MidiData, MidiEvent, MidiImportOptions, MidiPart, MidiTrack};
 use nbs_io::midi_enhanced::{EnhancedMidiOptions, MidiSlot};
@@ -16,6 +16,7 @@ enum Phase {
 }
 
 struct Probe {
+    shot: Option<std::sync::mpsc::Receiver<std::sync::Arc<egui::ColorImage>>>,
     state: EditorState,
     output: PathBuf,
     phase: Phase,
@@ -86,21 +87,22 @@ impl Probe {
             output,
             phase: Phase::Dialog,
             frames: 0,
+            shot: None,
             started: Instant::now(),
         }
     }
 
     fn save_screenshot(&self, image: &egui::ColorImage, name: &str) {
         let pixels: Vec<u8> = image
-            .pixels
+            .pixels()
             .iter()
             .flat_map(|color| color.to_array())
             .collect();
         image::save_buffer(
             self.output.join(name),
             &pixels,
-            image.size[0] as u32,
-            image.size[1] as u32,
+            image.resolution()[0] as u32,
+            image.resolution()[1] as u32,
             image::ColorType::Rgba8,
         )
         .expect("save native screenshot");
@@ -108,25 +110,13 @@ impl Probe {
 }
 
 impl eframe::App for Probe {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         assert!(
             self.started.elapsed() < Duration::from_secs(30),
             "native screenshot timed out"
         );
-        let images = ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .filter_map(|event| {
-                    if let Event::Screenshot { image, .. } = event {
-                        Some(image.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-        });
-        for image in images {
+        if let Some(image) = self.shot.as_ref().and_then(|rx| rx.try_recv().ok()) {
             if self.phase == Phase::WaitingDialog {
                 self.save_screenshot(&image, "enhanced-dialog.png");
                 self.state.emit(Command::MidiImportRun);
@@ -142,10 +132,16 @@ impl eframe::App for Probe {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
-        nbs_editor::show(ctx, &mut self.state);
+        nbs_editor::show(root, &mut self.state);
         self.frames += 1;
         if self.phase == Phase::Dialog && self.frames >= 5 {
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.shot = Some(rx);
+            let wake = ctx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = tx.send(image);
+                wake.request_repaint();
+            });
             self.phase = Phase::WaitingDialog;
         } else if self.phase == Phase::Imported && self.frames >= 5 {
             assert!(self.state.window.is_none());
@@ -171,7 +167,13 @@ impl eframe::App for Probe {
                 nbs_core::nbs::NBS_VERSION,
             )
             .expect("save synthetic NBS");
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.shot = Some(rx);
+            let wake = ctx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = tx.send(image);
+                wake.request_repaint();
+            });
             self.phase = Phase::WaitingImported;
         }
         ctx.request_repaint_after(Duration::from_millis(40));

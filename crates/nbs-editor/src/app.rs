@@ -123,7 +123,8 @@ fn show_detached_notice(state: &mut EditorState, ui: &mut egui::Ui, area: Rect) 
     }
 }
 
-pub fn show(ctx: &Context, state: &mut EditorState) {
+pub fn show(root: &mut egui::Ui, state: &mut EditorState) {
+    let ctx = &root.ctx().clone();
     // 界面语言每帧跟 prefs 对齐；原版 language 只在设置菜单和读档时赋值，
     // 下拉切换后下一帧生效，这里的语义相同。
     crate::set_language(state.prefs.language);
@@ -135,7 +136,8 @@ pub fn show(ctx: &Context, state: &mut EditorState) {
     }
     // egui 内置控件（菜单、下拉条目、tooltip）走 TextStyle，原版这些控件全用
     // `font_main` 12px / `font_small` 10.67px —— 把默认档钉到原版字号。
-    ctx.style_mut(|style| {
+    ctx.options_mut(|o| o.quit_shortcuts.clear());
+    ctx.global_style_mut(|style| {
         let ts = &mut style.text_styles;
         ts.insert(egui::TextStyle::Small, crate::fonts::small_font());
         ts.insert(egui::TextStyle::Body, crate::fonts::main_font());
@@ -182,10 +184,10 @@ pub fn show(ctx: &Context, state: &mut EditorState) {
     // 各自盖上来，只有编辑区四周的空白会露出图片。
     crate::background::paint(state, ctx);
 
-    egui::TopBottomPanel::top("nbs_menu")
+    egui::Panel::top("nbs_menu")
         .frame(tight())
-        .exact_height(MENU_HEIGHT)
-        .show(ctx, |ui| show_menu_bar(state, ui));
+        .exact_size(MENU_HEIGHT)
+        .show(root, |ui| show_menu_bar(state, ui));
 
     // v3.12 control_draw.gml:1895-1900：多标签时工具栏（spr_iconbar）画在
     // `20 + song_tab_offset` —— 工具栏自己也要下移，标签条（y=24..58）落在
@@ -193,25 +195,25 @@ pub fn show(ctx: &Context, state: &mut EditorState) {
     // 一起推下去；单标签/全屏时 offset=0，面板不建。
     let tab_offset = tabbar::height(state);
     if tab_offset > 0.0 {
-        egui::TopBottomPanel::top("nbs_tabspace")
+        egui::Panel::top("nbs_tabspace")
             .frame(tight())
-            .exact_height(tab_offset)
-            .show(ctx, |ui| {
+            .exact_size(tab_offset)
+            .show(root, |ui| {
                 ui.allocate_rect(ui.max_rect(), Sense::hover());
             });
     }
 
-    egui::TopBottomPanel::top("nbs_toolbar")
+    egui::Panel::top("nbs_toolbar")
         .frame(tight())
-        .exact_height(TOOLBAR_HEIGHT)
-        .show(ctx, |ui| show_toolbar(state, ui));
+        .exact_size(TOOLBAR_HEIGHT)
+        .show(root, |ui| show_toolbar(state, ui));
 
     tabbar::show(state, ctx);
 
-    egui::TopBottomPanel::bottom("nbs_status")
+    egui::Panel::bottom("nbs_status")
         .frame(tight())
-        .exact_height(STATUS_HEIGHT)
-        .show(ctx, |ui| show_status_bar(state, ui));
+        .exact_size(STATUS_HEIGHT)
+        .show(root, |ui| show_status_bar(state, ui));
 
     // 悬停琴键的五线谱：琴键面板里只登记请求，落笔延到中央面板之后（#112）。
     let mut chart: Option<ChartRequest> = None;
@@ -236,12 +238,12 @@ pub fn show(ctx: &Context, state: &mut EditorState) {
         } else {
             tight()
         };
-        chart = egui::TopBottomPanel::bottom("nbs_piano")
+        chart = egui::Panel::bottom("nbs_piano")
             .frame(panel_frame)
             .resizable(false)
             .show_separator_line(false)
-            .exact_height(PANEL_HEIGHT * state.prefs.piano_scale)
-            .show(ctx, |ui| show_piano(state, ui))
+            .exact_size(PANEL_HEIGHT * state.prefs.piano_scale)
+            .show(root, |ui| show_piano(state, ui))
             .inner;
     } else {
         // 悬停路由用的矩形是每帧由面板写入的；面板关掉后必须清掉，
@@ -259,17 +261,17 @@ pub fn show(ctx: &Context, state: &mut EditorState) {
     if layers_panel_shown(state, stage) {
         // #108：侧栏横轴脱离界面缩放 —— 宽度取 `prefs.layer_panel_width`（屏幕像素，
         // 拖面板右边界改，双击回 264），只有栏内行高跟缩放；原版是整幅画面等比缩放。
-        egui::SidePanel::left("nbs_layers")
+        egui::Panel::left("nbs_layers")
             .frame(tight())
-            .exact_width(panel_width(state))
+            .exact_size(panel_width(state))
             // egui 自己的那条边界分隔条默认就能拖（`SidePanel::resizable` 默认 true），
             // 且比我们的把手晚注册，会把这 5 px 的命中抢走。宽度既然由首选项说了算，
             // 就把它的拖拽关掉，只留我们这一条。
             .resizable(false)
-            .show(ctx, |ui| show_layers_panel(state, ui));
+            .show(root, |ui| show_layers_panel(state, ui));
     }
 
-    egui::CentralPanel::default().frame(tight()).show(ctx, |ui| {
+    egui::CentralPanel::default().frame(tight()).show(root, |ui| {
         let area = ui.available_rect_before_wrap();
         if stage {
             // 舞台独占这块：网格这一帧不画，就地编辑和右键菜单跟着停。
@@ -303,7 +305,7 @@ pub fn show(ctx: &Context, state: &mut EditorState) {
     // 这条路径整段跳过，`fx_input` 那次读偏好、算琴键栏矩形也一并省掉 ——
     // 两条表面互斥，同一帧只有一边在算图元。
     if fx_on && state.fx.lock().overlay_active() {
-        let overlay = fx_input(state, ctx, ctx.screen_rect());
+        let overlay = fx_input(state, ctx, ctx.content_rect());
         state.fx.lock().paint_overlay(ctx, &overlay);
     }
 
@@ -318,8 +320,12 @@ pub fn show(ctx: &Context, state: &mut EditorState) {
     // 不会顺手按到底下的按钮）。画布/琴键那几路读的是裸输入，各自有门
     // （`canvas_blocked`、`piano::show_piano`）；这里挡的是 egui 控件——
     // 工具栏图标、状态栏、图层行、窗口里的按钮，一处盖住比逐个面板加门可靠。
-    if state.menubar_open {
+    // Menu dismissal now happens on release. Only retain the shield for a
+    // still-open popup, so the next click reaches the underlying panel.
+    if state.menubar_open_end {
         click_shield(ctx);
+    } else if ctx.input(|i| i.pointer.any_released()) {
+        state.menubar_open = false;
     }
     // 对应原版每步结尾的 `prevwindow = window`：窗口自己的 Ctrl+P 关窗要等下一帧才生效。
     state.window_prev = state.window.clone();
@@ -338,19 +344,19 @@ pub fn show(ctx: &Context, state: &mut EditorState) {
 /// 挡板吞掉点击，但收菜单那一下不靠它——`menu.rs` 的 `stationary_interaction` 是拿
 /// 原始输入比 `area_contains` 判定的，不看谁赢得了这次点击。
 fn click_shield(ctx: &Context) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let top = screen.min.y + MENU_HEIGHT;
     if top >= screen.max.y {
         return;
     }
     let shield = Rect::from_min_max(egui::pos2(screen.min.x, top), screen.max);
-    egui::Area::new(egui::Id::new("nbs_menu_click_shield"))
+    egui::Area::new(egui::Id::unique("nbs_menu_click_shield"))
         .order(egui::Order::Middle)
+        .constrain(false)
         .fixed_pos(shield.min)
         .default_size(shield.size())
-        .sense(Sense::hover())
+        .sense(Sense::click())
         .show(ctx, |ui| {
-            // 空白 Area 本身只有 hover，真正吃掉点击的是这块带 `CLICK` 的子矩形。
             ui.allocate_rect(shield, Sense::CLICK);
         });
 }

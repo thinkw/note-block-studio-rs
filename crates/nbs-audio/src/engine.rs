@@ -364,11 +364,11 @@ fn open_stream_on(
             .build_output_stream::<f32, _, _>(
                 config,
                 move |data, _| {
-                    match cb_shared.try_lock() { Some(mut st) => {
+                    if let Some(mut st) = cb_shared.try_lock() {
                         st.render_interleaved(data, channels);
-                    } _ => {
+                    } else {
                         data.fill(0.0);
-                    }}
+                    }
                 },
                 move |e| on_stream_error(&err_shared, e),
                 None,
@@ -382,11 +382,11 @@ fn open_stream_on(
                     config,
                     move |data, _| {
                         scratch.resize(data.len(), 0.0);
-                        match render_shared.try_lock() { Some(mut st) => {
+                        if let Some(mut st) = render_shared.try_lock() {
                             st.render_interleaved(&mut scratch, channels);
-                        } _ => {
+                        } else {
                             scratch.fill(0.0);
-                        }}
+                        }
                         for (d, &s) in data.iter_mut().zip(scratch.iter()) {
                             *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
                         }

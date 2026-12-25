@@ -1099,7 +1099,7 @@ mod tests {
         let ctx = egui::Context::default();
         state.theme.apply(&ctx);
         crate::fonts::warm_up(&ctx);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = crate::test_frame(&ctx, egui::RawInput::default(), |ctx| {
             crate::show(ctx, &mut state);
         });
         assert!(state.transcription.task.is_none());

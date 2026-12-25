@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use egui::{Color32, Context, Event, LayerId, Pos2, Rect, Vec2, ViewportCommand};
+use egui::{Color32, LayerId, Pos2, Rect, Vec2, ViewportCommand};
 
 const W: u32 = 1920;
 const H: u32 = 1080;
@@ -29,6 +29,7 @@ fn blocks() -> [(&'static str, Option<Color32>, Option<Color32>); 4] {
 }
 
 struct Probe {
+    shot: Option<std::sync::mpsc::Receiver<std::sync::Arc<egui::ColorImage>>>,
     out: PathBuf,
     frames: usize,
     done: bool,
@@ -39,19 +40,11 @@ impl eframe::App for Probe {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        let shots: Vec<Event> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter(|e| matches!(e, Event::Screenshot { .. }))
-                .cloned()
-                .collect()
-        });
-        for event in shots {
-            if let Event::Screenshot { image, .. } = event {
-                report(&image, &self.out);
-                self.done = true;
-            }
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
+        if let Some(image) = self.shot.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            report(&image, &self.out);
+            self.done = true;
         }
         if self.done {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -66,7 +59,7 @@ impl eframe::App for Probe {
         }
         if self.frames == 5 {
             let ppi = ctx.pixels_per_point().max(0.5);
-            let logical = ctx.screen_rect().size();
+            let logical = ctx.content_rect().size();
             println!(
                 "ppi {ppi:.3} 逻辑 {:.0}×{:.0} → 期望回读 {:.0}×{:.0}",
                 logical.x,
@@ -74,21 +67,27 @@ impl eframe::App for Probe {
                 logical.x * ppi,
                 logical.y * ppi
             );
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.shot = Some(rx);
+            let wake = ctx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = tx.send(image);
+                wake.request_repaint();
+            });
         }
         if self.frames < 4 {
             ctx.request_repaint();
             return;
         }
 
-        let unit = ctx.screen_rect().width() / W as f32;
-        let base = ctx.screen_rect().min;
+        let unit = ctx.content_rect().width() / W as f32;
+        let base = ctx.content_rect().min;
         let bw = W / 4;
         let p = ctx.layer_painter(LayerId::background());
         for (index, (_name, under, over)) in blocks().iter().enumerate() {
             let rect = Rect::from_min_max(
                 Pos2::new(base.x + index as f32 * bw as f32 * unit, base.y),
-                Pos2::new(base.x + (index as f32 + 1.0) * bw as f32 * unit, base.y + ctx.screen_rect().height()),
+                Pos2::new(base.x + (index as f32 + 1.0) * bw as f32 * unit, base.y + ctx.content_rect().height()),
             );
             if let Some(color) = under {
                 p.rect_filled(rect, 0.0, *color);
@@ -102,21 +101,21 @@ impl eframe::App for Probe {
 }
 
 fn report(img: &egui::ColorImage, out: &PathBuf) {
-    let (w, h) = (img.size[0] as u32, img.size[1] as u32);
+    let (w, h) = (img.resolution()[0] as u32, img.resolution()[1] as u32);
     println!("回读尺寸 {w}×{h}（期望 {W}×{H}）");
     for (index, (name, ..)) in blocks().iter().enumerate() {
         let x = (index as u32 * (w / 4) + w / 8).clamp(0, w.saturating_sub(1)) as usize;
-        println!("  {name:20} 中心像素 {:?}", img.pixels[(h / 2) as usize * w as usize + x]);
+        println!("  {name:20} 中心像素 {:?}", img.pixels()[(h / 2) as usize * w as usize + x]);
     }
 
-    let alpha: Vec<u8> = img.pixels.iter().map(|c| c.a()).collect();
+    let alpha: Vec<u8> = img.pixels().iter().map(|c| c.a()).collect();
     let zero = alpha.iter().filter(|a| **a == 0).count();
     let full = alpha.iter().filter(|a| **a == 255).count();
     println!("alpha 分布：0 有 {zero} 个 / 255 有 {full} 个 / 中间值 {} 个", alpha.len() - zero - full);
 
     // 预乘的特征：RGB 与 alpha 同比例缩水（直通的话 half-green 应当是 (0,255,0)）。
     let half = (w / 4 * 2 + w / 8) as usize;
-    let probe = img.pixels[(h / 2) as usize * w as usize + half.min(w as usize - 1)];
+    let probe = img.pixels()[(h / 2) as usize * w as usize + half.min(w as usize - 1)];
     println!(
         "half-green 块：读回 {probe:?} → 直通应是 (0,255,0,{})，预乘应是 (0,{},0,{})",
         probe.a(),
@@ -124,7 +123,7 @@ fn report(img: &egui::ColorImage, out: &PathBuf) {
         probe.a()
     );
 
-    let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+    let raw: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
     if let Some(buf) = image::RgbaImage::from_raw(w, h, raw.clone()) {
         let _ = buf.save(out.join("probe-raw.png"));
     }
@@ -164,6 +163,6 @@ fn main() -> eframe::Result<()> {
                 .with_position(Pos2::new(0.0, 0.0)),
             ..Default::default()
         },
-        Box::new(move |_cc| Ok(Box::new(Probe { out, frames: 0, done: false }))),
+        Box::new(move |_cc| Ok(Box::new(Probe { shot: None, out, frames: 0, done: false }))),
     )
 }

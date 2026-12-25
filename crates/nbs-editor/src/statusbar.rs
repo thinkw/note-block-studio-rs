@@ -140,7 +140,7 @@ pub fn show_status_bar(state: &mut EditorState, ui: &mut Ui) {
             vec2(TOGGLE_W, TOGGLE_H),
         );
         let resp = ui.allocate_rect(btn, Sense::click());
-        if resp.clicked() {
+        if !state.menubar_open && resp.clicked() {
             state.emit(Command::ToggleFlag(Flag::ShowPiano));
         }
         let on = state.flags.show_piano;

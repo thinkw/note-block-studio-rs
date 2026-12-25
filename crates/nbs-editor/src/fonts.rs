@@ -233,7 +233,7 @@ mod tests {
     use super::*;
 
     fn pass(ctx: &Context) {
-        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let _ = crate::test_frame(&ctx, egui::RawInput::default(), |_| {});
     }
 
     /// 默认字体打头，中文只垫尾兜底 —— 这是 #98「改用默认字体」的契约：
@@ -317,27 +317,27 @@ mod tests {
         let ctx = Context::default();
         pass(&ctx);
         assert!(
-            !ctx.fonts(|f| f.has_glyphs(&id_main, "A音符")),
+            !ctx.fonts_mut(|f| f.has_glyphs(&id_main, "A音符")),
             "默认字体不该全有这些字形，否则这个用例证明不了什么"
         );
 
         let has_cjk = install(&ctx);
         pass(&ctx);
         assert!(
-            ctx.fonts(|f| f.has_glyphs(&id_main, "BPM = 123")),
+            ctx.fonts_mut(|f| f.has_glyphs(&id_main, "BPM = 123")),
             "默认字体的拉丁字形缺失"
         );
         assert!(
-            ctx.fonts(|f| f.has_glyphs(&id_bold, "13:37")),
+            ctx.fonts_mut(|f| f.has_glyphs(&id_bold, "13:37")),
             "粗体族没有字形"
         );
         assert!(
-            ctx.fonts(|f| f.has_glyphs(&id_small, "12:34/ 56:78")),
+            ctx.fonts_mut(|f| f.has_glyphs(&id_small, "12:34/ 56:78")),
             "small 族没有字形"
         );
         if has_cjk {
             assert!(
-                ctx.fonts(|f| f.has_glyphs(&id_main, "音符速度")),
+                ctx.fonts_mut(|f| f.has_glyphs(&id_main, "音符速度")),
                 "字体表说有中文来源，画出来却是空框"
             );
         } else {

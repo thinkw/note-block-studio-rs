@@ -184,7 +184,7 @@ impl InputSnapshot {
             ctrl: i.modifiers.ctrl,
             shift: i.modifiers.shift,
             alt: i.modifiers.alt,
-            scroll: i.raw_scroll_delta,
+            scroll: crate::wheel_delta(i),
             time: i.time,
         })
     }

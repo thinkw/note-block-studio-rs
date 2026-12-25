@@ -187,7 +187,7 @@ impl Strip {
         if paths.is_empty() {
             return None;
         }
-        let mut img = ColorImage::new([paths.len() * fw as usize, fh as usize], Color32::TRANSPARENT);
+        let mut img = ColorImage::filled([paths.len() * fw as usize, fh as usize], Color32::TRANSPARENT);
         let row = img.width();
         for (i, path) in paths.iter().enumerate() {
             let Ok(decoded) = image::open(path) else { continue };
@@ -201,7 +201,7 @@ impl Strip {
             for y in 0..h as usize {
                 for x in 0..w as usize {
                     let p = rgba.get_pixel(x as u32, y as u32).0;
-                    img.pixels[y * row + x0 + x] = Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]);
+                    img.pixels_mut()[y * row + x0 + x] = Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]);
                 }
             }
         }
@@ -579,7 +579,7 @@ impl Bank {
     /// 原版 `draw_icon(i, x, y, str, locked, pressed)`。
     pub fn icon(&self, ui: &mut egui::Ui, at: Pos2, index: usize, tooltip: &str, locked: bool, pressed: bool, th: &Theme) -> IconHit {
         let rect = Rect::from_min_size(at, Vec2::new(25.0, 25.0));
-        let (resp, holding) = Self::ptr(ui, rect, Id::new(("icon", index, tooltip)));
+        let (resp, holding) = Self::ptr(ui, rect, Id::unique(("icon", index, tooltip)));
         let state = pointer_state(resp.hovered(), holding);
         let p = ui.painter();
         self.frame1.blit(p, at, Self::base(th.kind) + if pressed { 2 } else { state }, Vec2::new(25.0, 25.0), Color32::WHITE);
@@ -610,7 +610,7 @@ impl Bank {
     /// （帧号 `fdark + 2 * 按住`），抬手即关窗。
     pub fn back_button(&self, ui: &mut egui::Ui, at: Pos2, th: &Theme) -> bool {
         let rect = Rect::from_min_size(at, Vec2::new(40.0, 40.0));
-        let (resp, holding) = Self::ptr(ui, rect, Id::new("prefs_back"));
+        let (resp, holding) = Self::ptr(ui, rect, Id::unique("prefs_back"));
         let p = ui.painter();
         if resp.hovered() {
             let v = match (th.fdark, holding) {
@@ -639,7 +639,7 @@ impl Bank {
     /// Id 带坐标：首选项一页上有主题和帧率两个下拉框，共用一个 Id 会互相抢悬停态。
     pub fn arrow_button(&self, ui: &mut egui::Ui, at: Pos2, th: &Theme) -> bool {
         let rect = Rect::from_min_size(at, Vec2::new(17.0, 18.0));
-        let (resp, holding) = Self::ptr(ui, rect, Id::new(("prefs_arrow", at.x as i32, at.y as i32)));
+        let (resp, holding) = Self::ptr(ui, rect, Id::unique(("prefs_arrow", at.x as i32, at.y as i32)));
         let m = pointer_state(resp.hovered(), holding);
         let frame = m + 3 * theme_index(th.kind) + 3 * usize::from(th.fdark && th.kind == ThemeKind::Fluent);
         self.button_arrow.draw(&ui.painter(), at, frame, Color32::WHITE);
@@ -661,7 +661,7 @@ impl Bank {
         th: &Theme,
     ) -> bool {
         let rect = Rect::from_min_size(at, Vec2::new(25.0, 25.0));
-        let (resp, holding) = Self::ptr(ui, rect, Id::new(("insicon", list_index, tooltip)));
+        let (resp, holding) = Self::ptr(ui, rect, Id::unique(("insicon", list_index, tooltip)));
         let state = pointer_state(resp.hovered(), holding);
         let p = ui.painter();
         self.frame1.blit(p, at, Self::base(th.kind) + if pressed { 2 } else { state }, Vec2::new(25.0, 25.0), Color32::WHITE);
@@ -692,7 +692,7 @@ impl Bank {
     /// 动作类图标（展开 / 收起音色框），用 `icons` 里的高帧号。
     pub fn action_icon(&self, ui: &mut egui::Ui, at: Pos2, index: usize, tooltip: &str, pressed: bool, th: &Theme) -> bool {
         let rect = Rect::from_min_size(at, Vec2::new(25.0, 25.0));
-        let (resp, holding) = Self::ptr(ui, rect, Id::new(("actionicon", index, tooltip)));
+        let (resp, holding) = Self::ptr(ui, rect, Id::unique(("actionicon", index, tooltip)));
         let state = pointer_state(resp.hovered(), holding);
         let p = ui.painter();
         self.frame1.blit(p, at, Self::base(th.kind) + if pressed { 2 } else { state }, Vec2::new(25.0, 25.0), Color32::WHITE);
@@ -748,17 +748,17 @@ impl Bank {
     ) -> bool {
         let size = Vec2::splat(LAYER_ICON * scale);
         let rect = Rect::from_min_size(at, size);
-        let id = Id::new(("layericon", index, row));
+        let id = Id::unique(("layericon", index, row));
         let resp = ui.interact(rect, id, Sense::click_and_drag());
         let hovered = resp.hovered();
         let down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
         let press_now = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         // 划进来：上一帧划过的是别的按钮，这一帧在本按钮上且按着左键。
-        let prev = ui.ctx().data(|d| d.get_temp::<Id>(Id::new("layericon_prev_hover")));
+        let prev = ui.ctx().data(|d| d.get_temp::<Id>(Id::unique("layericon_prev_hover")));
         let entered = hovered && down && prev != Some(id);
         if hovered {
             ui.ctx()
-                .data_mut(|d| d.insert_temp(Id::new("layericon_prev_hover"), id));
+                .data_mut(|d| d.insert_temp(Id::unique("layericon_prev_hover"), id));
         }
         let state = pointer_state(hovered, hovered && down);
         let p = ui.painter();
@@ -797,7 +797,7 @@ impl Bank {
     ) -> bool {
         let size = Vec2::splat(LAYER_ICON * scale);
         let rect = Rect::from_min_size(at, size);
-        let (resp, holding) = Self::ptr(ui, rect, Id::new(("macroicon", index, tooltip)));
+        let (resp, holding) = Self::ptr(ui, rect, Id::unique(("macroicon", index, tooltip)));
         let state = pointer_state(resp.hovered(), holding);
         let p = ui.painter();
         self.frame4_blit(p, at, state, size, th, hires);

@@ -222,7 +222,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let out = ctx.run(input, |ctx| {
+        let out = crate::test_frame(&ctx, input, |ctx| {
             let _lock = frame_lock();
             crate::show(ctx, &mut state);
         });
@@ -255,7 +255,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        let _ = crate::test_frame(&ctx, input, |ctx| {
             let _lock = frame_lock();
             crate::show(ctx, &mut state)
         });
@@ -457,7 +457,7 @@ mod gui_export_tests {
             )),
             ..Default::default()
         };
-        let out = ctx.run(input, |ctx| {
+        let out = crate::test_frame(&ctx, input, |ctx| {
             let _lock = frame_lock();
             crate::show(ctx, state)
         });
@@ -613,7 +613,7 @@ mod gui_window_tests {
     ) -> egui::FullOutput {
         crate::fonts::warm_up(ctx);
         let _lock = frame_lock();
-        ctx.run(input, |ctx| crate::show(ctx, state))
+        crate::test_frame(&ctx, input, |ctx| crate::show(ctx, state))
     }
 
     /// 用户反馈：20Hz 导出窗报告一长就顶出屏幕，底部「关闭」和右上角的叉一起摸不着。
@@ -627,7 +627,7 @@ mod gui_window_tests {
         state.theme.apply(&ctx);
         state.prefs.language = 1;
         let height = |id: &str| -> f32 {
-            ctx.memory(|m| m.area_rect(egui::Id::new(id)))
+            ctx.memory(|m| m.area_rect(egui::Id::unique(id)))
                 .map(|r| r.height())
                 .unwrap_or_else(|| panic!("{id} 应当画出来"))
         };
@@ -700,6 +700,8 @@ mod gui_window_tests {
             wheel.events.push(egui::Event::PointerMoved(center));
             wheel.events.push(egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Page,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 delta: egui::vec2(0.0, -1.0),
                 modifiers: Default::default(),
             });
@@ -770,8 +772,8 @@ mod gui_window_tests {
         crate::fonts::warm_up(&ctx);
         {
             let _lock = frame_lock();
-            let _ = ctx.run(esc(), |ctx| {
-                ctx.memory_mut(|m| m.request_focus(egui::Id::new("nbs_fake_textedit")));
+            let _ = crate::test_frame(&ctx, esc(), |ctx| {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("nbs_fake_textedit")));
                 crate::show(ctx, &mut state);
             });
         }
@@ -784,8 +786,8 @@ mod gui_window_tests {
         // 4b) 焦点交还之后，下一次 Escape 就关得掉——闸门不是死路。
         {
             let _lock = frame_lock();
-            ctx.run(esc(), |ctx| {
-                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("nbs_fake_textedit")));
+            let _ = crate::test_frame(&ctx, esc(), |ctx| {
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("nbs_fake_textedit")));
                 crate::show(ctx, &mut state);
             });
         }
@@ -5172,7 +5174,7 @@ mod gui_window_tests {
             frame_out(&mut state, &ctx, base_input());
             let out = frame_out(&mut state, &ctx, base_input());
             let win = ctx
-                .memory(|m| m.area_rect(egui::Id::new("nbs_win_MinecraftCompat")))
+                .memory(|m| m.area_rect(egui::Id::unique("nbs_win_MinecraftCompat")))
                 .expect("窗口矩形已记账");
             // 「确定」这颗窗里只有一颗：先按文字定位，再取套住它的那颗按钮矩形。
             let label = out
@@ -6141,7 +6143,7 @@ mod gui_piano_tests {
     fn run(state: &mut EditorState, ctx: &egui::Context, inp: egui::RawInput) -> egui::FullOutput {
         crate::fonts::warm_up(ctx);
         let _lock = frame_lock();
-        ctx.run(inp, |ctx| crate::show(ctx, state))
+        crate::test_frame(&ctx, inp, |ctx| crate::show(ctx, state))
     }
 
     /// 这几条用例断言的是原版默认界面，用 `for_test()` 把界面档位钉回出厂值
@@ -6454,7 +6456,7 @@ mod fx_wiring_tests {
             )),
             ..Default::default()
         };
-        let out = ctx.run(input, |ctx| {
+        let out = crate::test_frame(&ctx, input, |ctx| {
             let _lock = frame_lock();
             crate::show(ctx, state)
         });
@@ -6628,3 +6630,61 @@ mod fx_wiring_tests {
         }
     }
 }
+
+/// Current frame only. Preserve the original 40-point Windows wheel notch.
+pub fn wheel_delta(input: &egui::InputState) -> egui::Vec2 {
+    use egui::{Event, MouseWheelUnit};
+    let mut total = egui::Vec2::ZERO;
+    for event in &input.events {
+        if let Event::MouseWheel { unit, delta, modifiers, .. } = event {
+            let d = *delta * match unit {
+                MouseWheelUnit::Point => 1.0,
+                MouseWheelUnit::Line => 40.0,
+                MouseWheelUnit::Page => input.content_rect().height(),
+            };
+            total += if modifiers.shift { egui::vec2(d.x + d.y, 0.0) } else { d };
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use egui::{Context, Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase, Vec2, vec2};
+
+    #[test]
+    fn wheel_uses_event_units_and_has_no_tail() {
+        let ctx = Context::default();
+        let wheel = |unit, delta, modifiers| Event::MouseWheel {
+            unit, delta, modifiers, source: MouseWheelSource::Unknown, phase: TouchPhase::Move,
+        };
+        let frame = |events| {
+            let mut result = Vec2::ZERO;
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 480.0))),
+                events, ..Default::default()
+            };
+            let _ = crate::test_frame(&ctx, input, |ui| result = ui.input(super::wheel_delta));
+            result
+        };
+        assert_eq!(frame(vec![
+            wheel(MouseWheelUnit::Line, vec2(0.0, 1.0), Modifiers::SHIFT),
+            wheel(MouseWheelUnit::Point, vec2(0.0, -2.5), Modifiers::NONE),
+        ]), vec2(40.0, -2.5));
+        assert_eq!(frame(vec![]), Vec2::ZERO);
+        assert_eq!(frame(vec![wheel(MouseWheelUnit::Page, vec2(0.0, -1.0), Modifiers::NONE)]), vec2(0.0, -480.0));
+        assert_eq!(frame(vec![wheel(MouseWheelUnit::Line, vec2(0.0, 1.0), Modifiers::CTRL)]), vec2(0.0, 40.0));
+    }
+}
+
+ /// Headless tests inspect shapes but never upload texture changes to a GPU.
+ #[cfg(test)]
+ fn test_frame(
+     ctx: &egui::Context,
+     input: egui::RawInput,
+     draw: impl FnMut(&mut egui::Ui),
+ ) -> egui::FullOutput {
+     let mut output = ctx.run_ui(input, draw);
+     output.textures_delta.clear();
+     output
+ }

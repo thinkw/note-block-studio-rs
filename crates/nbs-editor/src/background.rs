@@ -107,9 +107,9 @@ pub fn bake(ctx: &Context, path: &Path) -> Result<Wallpaper, String> {
     );
     let blurred = image::imageops::blur(&tiny, 1.0);
     let (tw, th) = blurred.dimensions();
-    let mut img = ColorImage::new([tw as usize, th as usize], Color32::TRANSPARENT);
+    let mut img = ColorImage::filled([tw as usize, th as usize], Color32::TRANSPARENT);
     for (i, px) in blurred.pixels().enumerate() {
-        img.pixels[i] = Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]);
+        img.pixels_mut()[i] = Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]);
     }
     let texture = ctx.load_texture("nbs_wallpaper", img, TextureOptions::LINEAR);
     Ok(Wallpaper {
@@ -130,7 +130,7 @@ pub fn paint(state: &crate::state::EditorState, ctx: &Context) {
     let Some(wp) = state.wallpaper.as_ref() else {
         return;
     };
-    let window = ctx.screen_rect();
+    let window = ctx.content_rect();
     if window.width() <= 0.0 || window.height() <= 0.0 {
         return;
     }

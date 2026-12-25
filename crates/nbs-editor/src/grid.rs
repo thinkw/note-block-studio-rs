@@ -371,19 +371,19 @@ fn player_dragbar(
         );
         p.circle_filled(knob, 10.0, Color32::WHITE);
         p.circle_filled(knob, 5.0, th.accent);
-    } else { match state.icons.bank() { Some(bank) => {
+    } else if let Some(bank) = state.icons.bank() {
         // 经典主题的手柄是 `spr_icons` 第 9 帧（draw_dragbar 内 draw_sprite(..., 9, ...)）。
         bank.icon_glyph(
             p,
             knob - Vec2::new(12.0, 11.0),
             crate::icons::frame::DRAG_KNOB,
         );
-    } _ => {}}}
+    }
     let track = Rect::from_min_size(pos2(x - 3.0, y - 2.0), Vec2::new(len + 6.0, 6.0 + h - 2.0));
     let hot = Rect::from_center_size(knob, Vec2::splat(13.0));
     let resp = ui.interact(
         track.union(hot),
-        egui::Id::new("player_position"),
+        egui::Id::unique("player_position"),
         Sense::click_and_drag(),
     );
     if resp.dragged() || resp.clicked() {
@@ -2084,7 +2084,7 @@ fn draw_context_menu(state: &mut EditorState, ui: &Ui) {
     let mut cmds: Vec<Command> = Vec::new();
     let mut close = false;
 
-    let area = egui::Area::new(egui::Id::new("grid_context_menu"))
+    let area = egui::Area::new(egui::Id::unique("grid_context_menu"))
         .fixed_pos(menu.pos)
         .order(egui::Order::Foreground)
         .interactable(true);
@@ -3334,7 +3334,7 @@ mod tests {
         let out = {
             let ctx = egui::Context::default();
             crate::fonts::install(&ctx);
-            ctx.run(egui::RawInput::default(), |ctx| {
+            crate::test_frame(&ctx, egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     draw_timeline(&st, ui, ruler_rect());
                 });
@@ -3372,7 +3372,7 @@ mod tests {
             let out = {
                 let ctx = egui::Context::default();
                 crate::fonts::install(&ctx);
-                ctx.run(egui::RawInput::default(), |ctx| {
+                crate::test_frame(&ctx, egui::RawInput::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         draw_grid(&mut st, ui, grid_rect());
                     });
@@ -3439,7 +3439,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(ppi);
         crate::fonts::install(&ctx);
-        let out = ctx.run(egui::RawInput::default(), |ctx| {
+        let out = crate::test_frame(&ctx, egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 draw_grid(&mut st, ui, grid_rect());
             });

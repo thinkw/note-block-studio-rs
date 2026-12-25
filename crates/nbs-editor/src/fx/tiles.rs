@@ -502,9 +502,9 @@ fn load_png(ctx: &Context, path: &Path) -> Option<TextureHandle> {
     if w == 0 || h == 0 {
         return None;
     }
-    let mut color = egui::ColorImage::new([w as usize, h as usize], Color32::TRANSPARENT);
+    let mut color = egui::ColorImage::filled([w as usize, h as usize], Color32::TRANSPARENT);
     for (i, px) in img.pixels().enumerate() {
-        color.pixels[i] = Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]);
+        color.pixels_mut()[i] = Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]);
     }
     // 16×16 的方块面是像素画：放大必须用最近邻，否则糊成一片。等距图有 300 px，
     // 画进 45 px 的格子是缩小，得线性 + mipmap，不然棱边全是锯齿。
@@ -788,7 +788,7 @@ mod tests {
             .texture(&ctx, "dirt", TileLook::Iso)
             .expect("两层都有 dirt，总该读到一张");
         assert_eq!(
-            cube.size(),
+            cube.resolution(),
             [64, 64],
             "声道方块该拿等距图那张（64），不是 16×16 的方块面"
         );
@@ -796,14 +796,14 @@ mod tests {
             tiles
                 .texture(&ctx, "dirt", TileLook::Face)
                 .expect("方块面就在首选那层")
-                .size(),
+                .resolution(),
             [16, 16],
             "方块排该拿方块面那张，不是 wiki 的立方体"
         );
         let flat = tiles
             .texture(&ctx, "stone", TileLook::Iso)
             .expect("等距层没有 stone，要退到方块面");
-        assert_eq!(flat.size(), [16, 16], "退到的是方块面那张");
+        assert_eq!(flat.resolution(), [16, 16], "退到的是方块面那张");
         assert!(tiles
             .texture(&ctx, "not_a_block", TileLook::Face)
             .is_none());
@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(
             via_sibling
                 .texture(&ctx, "dirt", TileLook::Iso)
-                .map(|t| t.size()),
+                .map(|t| t.resolution()),
             Some([64, 64]),
             "open_in 认出来的那层要真的用上报给画面"
         );

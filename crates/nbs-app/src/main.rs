@@ -50,6 +50,7 @@ mod fx_export;
 struct NbsApp {
     state: EditorState,
     last_title: String,
+    hidden_paint_pending: bool,
     /// `--control` 起起来的回环服务。留着的唯一理由是要在退出时 `stop()`：
     /// 发现文件（端口 + token）必须跟着进程一起消失，否则桥接进程会去连一个死端口。
     /// 设置页上的开关也改这个字段——那一趟的同意是命令行给的，收走得由这里下手。
@@ -146,6 +147,7 @@ impl NbsApp {
         Self {
             state,
             last_title: String::new(),
+            hidden_paint_pending: false,
             control,
             control_cli_dirs: cli_dirs,
             #[cfg(windows)]
@@ -396,7 +398,7 @@ fn set_swap_interval(on: bool) -> bool {
     }
 }
 
-/// 非 Windows 没有 `wglSwapIntervalEXT`：只走 `NativeOptions.vsync`（下次启动生效）。
+/// 非 Windows 没有 `wglSwapIntervalEXT`：只走 `NativeOptions.glow_options.vsync`（下次启动生效）。
 #[cfg(not(windows))]
 fn set_swap_interval(_on: bool) -> bool {
     false
@@ -414,6 +416,15 @@ impl Drop for NbsApp {
 }
 
 impl eframe::App for NbsApp {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // Keep the frame order of transport, shortcuts, MCP and deferred viewports
+        // on demand. A hidden logic pass has stale events and cannot paint.
+        if !self.hidden_paint_pending && ctx.input(|i| i.viewport().visible() == Some(false)) {
+            self.hidden_paint_pending = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
+    }
+
     /// 原生选框在自己的调用里泵 Win32 消息循环，绝不能开在 egui 帧中间；
     /// eframe 在 `ctx.run` 之前调这条钩子，正好用来把上一帧攒下的选框请求变成系统对话框。
     /// 对话框是模态的，函数返回时用户已经选完或取消，下一条命令进 `state.pending`。
@@ -431,14 +442,16 @@ impl eframe::App for NbsApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.hidden_paint_pending = false;
+        let ctx = &root.ctx().clone();
         // 滚动输入探针（NBS_TPDIAG=1 才有开销）：只记日志，不改任何滚动状态。
         #[cfg(windows)]
         tp_diag::tick(ctx);
         // 原生窗口关闭先拦住：原版 control_end 不可取消，但逐标签问完仍要保留失败恢复文件。
         // eframe 允许用 CancelClose 把退出推迟到这些决定办完；已确认的退出不再拦。
-        if ctx.input(|i| i.viewport().close_requested()) && !self.state.quit_confirmed {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.state.quit_confirmed {
             self.state.emit(Command::BeginQuit(QuitMode::NativeClose));
         }
         if self.state.prefs.fx_window {
@@ -472,7 +485,7 @@ impl eframe::App for NbsApp {
 
         // 根窗口不再依赖 clear_color；先把整窗铺回原来的主题色，壁纸与面板随后盖上。
         ctx.layer_painter(egui::LayerId::background())
-            .rect_filled(ctx.screen_rect(), 0.0, self.root_backdrop());
+            .rect_filled(ctx.content_rect(), 0.0, self.root_backdrop());
         // 「旧图标」开关切换的那一帧，`EditorState` 才把 egui 的图标命令发出去，而这条命令要等
         // 帧末才冲刷给平台层；winit 收到后只写 ICON_SMALL，还是没缩放的 256x256。所以这里以
         // `applied_window_icon`（= 上一帧确实发过命令）为准，晚一帧再写 WM_SETICON，
@@ -495,7 +508,12 @@ impl eframe::App for NbsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
-        nbs_editor::show(ctx, &mut self.state);
+        nbs_editor::show(root, &mut self.state);
+        // A clean project can finish quitting in this pass. Do not send
+        // CancelClose alongside Close: eframe gives cancellation priority.
+        if close_requested && !self.state.quit_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         if let Some(window) = &self.fx_window {
             // 主窗这一帧先确保图标/字体/时间轴就绪，浮窗再拍视觉快照。
             window.sync_from_state(&self.state);
@@ -506,7 +524,7 @@ impl eframe::App for NbsApp {
             self.apply_control_change(change, ctx);
         }
         // 用户要求 #119：首选项那颗「垂直同步」。eframe 只在建窗时读
-        // `NativeOptions.vsync`，运行中没有任何公开入口，所以这里直接改当前 GL
+        // `NativeOptions.glow_options.vsync`，运行中没有任何公开入口，所以这里直接改当前 GL
         // 上下文的换帧间隔；改不动（非 Windows、驱动不认）时设置也已经落盘，
         // 下次启动由上面的 NativeOptions 接上——状态栏那句话按实际结果说。
         if let Some(on) = self.state.vsync_request.take() {
@@ -540,7 +558,7 @@ impl eframe::App for NbsApp {
                 let builder = window.builder();
                 let id = nbs_editor::fx::window::viewport_id();
                 ctx.show_viewport_deferred(id, builder, move |ctx, class| {
-                    window.paint(ctx, class)
+                    window.paint(ctx.ctx(), class)
                 });
                 if self.fx_window_focus_pending {
                     ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
@@ -725,7 +743,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         // 用户要求 #119：垂直同步跟着首选项走（eframe 出厂为 true，出厂值一致）。
-        vsync: prefs.vsync,
+        glow_options: eframe::egui_glow::GlowConfiguration { vsync: prefs.vsync, ..Default::default() },
         ..Default::default()
     };
     eframe::run_native(

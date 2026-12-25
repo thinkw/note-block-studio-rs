@@ -69,11 +69,14 @@ fn render(mode: &str) -> Vec<Item> {
     state.prefs.show_piano = piano;
     // 宏条只在「有选区 + 开钢琴」时才画（原版 1496 `if (selected != 0 && show_piano)`），
     // 所以先把整首曲子选中，否则这一帧根本不会出现宏条。
+    state.window = None;
+    state.doc.song.set(0, 0, nbs_core::Note::new(0, 40));
     state.doc.select_all();
     if mode == "classic" {
         state.theme = nbs_editor::Theme::new(nbs_editor::ThemeKind::Aqua);
     }
     let ctx = egui::Context::default();
+    nbs_editor::fonts::install(&ctx);
     state.theme.apply(&ctx);
     ctx.set_pixels_per_point(1.0);
     let raw = egui::RawInput {
@@ -84,7 +87,8 @@ fn render(mode: &str) -> Vec<Item> {
     // 所以连跑两帧，取尺寸已经稳定的第二帧来核对。
     let mut items = Vec::new();
     for frame in 0..2 {
-        let out = ctx.run(raw.clone(), |ctx| nbs_editor::show(ctx, &mut state));
+        let mut out = ctx.run_ui(raw.clone(), |ctx| nbs_editor::show(ctx, &mut state));
+        out.textures_delta.clear();
         if frame == 1 {
             for clipped in &out.shapes {
                 walk(&clipped.shape, &mut items);
@@ -221,23 +225,29 @@ fn report(mode: &str) {
         // 左端 x = floor((1440-1404)/2) = 18，面板顶 = 900 - 状态栏 24 - 钢琴 130 = 746；
         // 默认 startkey = 27 - 18 = 9。
         let (keys, x0, key_y) = (36usize, 18.0f32, 746.0f32);
+        // The sprite includes transparent padding. Its quad is 40×121 for both
+        // colors, while the actual white key pitch is 39 and black caps are 25×71.
+        let key_shape = |i: &Item, width, height| {
+            (i.kind == "贴图" && near(i.w, 40.0) && near(i.h, 121.0))
+                || (i.kind == "矩形" && near(i.w, width) && near(i.h, height))
+        };
         let mut wx: Vec<f32> = items
             .iter()
-            .filter(|i| i.kind == "矩形" && near(i.w, 39.0) && near(i.h, 121.0) && near(i.y, key_y))
+            .filter(|i| key_shape(i, 39.0, 121.0) && near(i.y, key_y))
             .map(|i| i.x)
             .collect();
         wx.sort_by(f32::total_cmp);
         wx.dedup();
         let step_ok = wx.windows(2).all(|p| (p[1] - p[0] - 39.0).abs() < 0.6);
         mark(
-            wx.len() == keys && step_ok,
+            wx.len() == keys && step_ok && near(wx[0], x0),
             "白键",
             &format!("{} 根 x {:.0}..{:.0} 步进 {:.0}", wx.len(), wx.first().copied().unwrap_or(0.0), wx.last().copied().unwrap_or(0.0), if wx.len() > 1 { wx[1] - wx[0] } else { 0.0 }),
             &format!("{keys} 根 39×121 x {x0:.0}..{:.0} 步进 39", x0 + (keys as f32 - 1.0) * 39.0),
         );
         let mut bx: Vec<f32> = items
             .iter()
-            .filter(|i| i.kind == "矩形" && near(i.w, 25.0) && near(i.h, 71.0) && near(i.y, key_y - 7.0))
+            .filter(|i| key_shape(i, 25.0, 71.0) && near(i.y, key_y - 7.0))
             .map(|i| i.x)
             .collect();
         bx.sort_by(f32::total_cmp);

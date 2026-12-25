@@ -2470,7 +2470,7 @@ impl EditorState {
     /// 状态记在开关上，得由这里关掉。MIDI 窗的两个菜单归 #122b：那个窗口
     /// 至今没有任何 Escape 路径，先不凭空加行为。
     pub fn close_prefs_dropdowns(&mut self, ctx: &Context) -> bool {
-        let egui_popup = ctx.memory(|m| m.any_popup_open());
+        let egui_popup = egui::Popup::is_any_open(ctx);
         // 按位或：四个开关都要被清一遍，不能被短路跳过。
         let mine = std::mem::take(&mut self.prefs_theme_menu)
             | std::mem::take(&mut self.prefs_rate_menu)

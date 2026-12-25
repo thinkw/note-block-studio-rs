@@ -37,6 +37,7 @@ fn walk(shape: &Shape, out: &mut Vec<String>) {
 /// 画两帧（视口尺寸第二帧才稳），返回最后一帧画出的全部文字。
 fn draw(state: &mut EditorState) -> Vec<String> {
     let ctx = Context::default();
+    nbs_editor::fonts::install(&ctx);
     state.theme.apply(&ctx);
     ctx.set_pixels_per_point(1.0);
     let raw = egui::RawInput {
@@ -45,7 +46,8 @@ fn draw(state: &mut EditorState) -> Vec<String> {
     };
     let mut texts = Vec::new();
     for frame in 0..2 {
-        let out = ctx.run(raw.clone(), |ctx| nbs_editor::show(ctx, state));
+        let mut out = ctx.run_ui(raw.clone(), |ctx| nbs_editor::show(ctx, state));
+        out.textures_delta.clear();
         if frame == 1 {
             for clipped in &out.shapes {
                 walk(&clipped.shape, &mut texts);

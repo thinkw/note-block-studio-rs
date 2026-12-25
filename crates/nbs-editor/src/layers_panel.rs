@@ -256,7 +256,7 @@ fn panel_resize_handle(state: &mut EditorState, ui: &mut Ui) {
         pos2(area.right() - HANDLE_W, area.min.y),
         vec2(HANDLE_W, area.height()),
     );
-    let resp = ui.interact(rect, Id::new("layer_panel_resize"), Sense::click_and_drag());
+    let resp = ui.interact(rect, Id::unique("layer_panel_resize"), Sense::click_and_drag());
     let stopped = resp.drag_stopped();
     // 松手那一帧 egui 已经把 `dragged` 清空（`interaction.rs` 的 Released 分支），指针位置
     // 却还在。只认 `dragged` 就会丢掉最后一段移动，边界比光标窄几个像素。
@@ -567,7 +567,7 @@ fn header(
             pos2(start.x + hl.bars_x, band + 3.0 * u),
             vec2(BARS_W * u, 22.0 * u),
         );
-        ui.interact(bars_rect, Id::new("bars_box"), Sense::hover())
+        ui.interact(bars_rect, Id::unique("bars_box"), Sense::hover())
             .on_hover_text(tr(
                 "Position of the marker in bars, beats and sixteenths.",
                 "歌曲的进度（全音、四分、十六分）",
@@ -593,12 +593,12 @@ fn header(
             // 原版 `settempo = mouse_rectangle(xx, 57 + song_tab_offset, w, 22)`。
             state.tempo_press_in = inside;
         }
-        let focus_id = Id::new("tempo_input_focus");
+        let focus_id = Id::unique("tempo_input_focus");
         let had_focus = ui
             .ctx()
             .data(|d| d.get_temp::<bool>(focus_id))
             .unwrap_or(false);
-        let nested = ui.allocate_new_ui(
+        let nested = ui.scope_builder(
             UiBuilder::new()
                 .id_salt("tempo_input")
                 .max_rect(Rect::from_min_size(at, vec2(box_w * u, 21.0 * u)))
@@ -664,7 +664,7 @@ fn header(
         pos2(start.x + hl.tempo_x, band + 3.0 * u),
         vec2(TEMPO_HIT_W * u, 22.0 * u),
     );
-    let resp = ui.interact(hit, Id::new("tempo_box"), Sense::click_and_drag());
+    let resp = ui.interact(hit, Id::unique("tempo_box"), Sense::click_and_drag());
     let clicked = idle && resp.clicked();
     let started = idle && resp.drag_started();
     let rclicked = idle && resp.secondary_clicked();
@@ -833,7 +833,7 @@ fn reference_row(
             13.0 * u,
         ),
     );
-    let name = ui.interact(name_rect, Id::new("reference_name"), Sense::click());
+    let name = ui.interact(name_rect, Id::unique("reference_name"), Sense::click());
     let h = ui
         .painter()
         .layout_no_wrap("Reference".to_owned(), font.clone(), Color32::WHITE)
@@ -869,7 +869,7 @@ fn reference_row(
             pos2(at.x + x, y1 + 5.0 * u),
             vec2(GLYPH_HIT_W, GLYPH_HIT_H * u),
         );
-        let resp = ui.interact(hit, Id::new(("reference_drag", offset)), Sense::drag());
+        let resp = ui.interact(hit, Id::unique(("reference_drag", offset)), Sense::drag());
         let active = resp.hovered() || resp.dragged();
         let value = drag
             .filter(|d| d.offset == offset)
@@ -1060,7 +1060,7 @@ fn row(
         pos2(x1 + 10.0, y1 + 10.0 * u),
         vec2((box_right - x1 - 10.0).max(0.0), 13.0 * u),
     );
-    let name_resp = ui.interact(name_rect, Id::new(("layername", idx)), Sense::click());
+    let name_resp = ui.interact(name_rect, Id::unique(("layername", idx)), Sense::click());
     let name_clicked = idle && name_resp.clicked();
     let name_right = idle && name_resp.secondary_clicked();
     let name_pos = name_resp.hover_pos();
@@ -1074,14 +1074,14 @@ fn row(
         } else {
             (x1 + 11.0, y1 + 10.0 * u, name_w, 14.0 * u)
         };
-        let focus_id = Id::new(("layername_focus", idx));
+        let focus_id = Id::unique(("layername_focus", idx));
         let had_focus = ui
             .ctx()
             .data(|d| d.get_temp::<bool>(focus_id))
             .unwrap_or(false);
         let mut text = text;
         // 嵌套 ui 给一个跟滚动无关的稳定 id，否则逐行 id 会随滚动串到别的图层上。
-        let nested = ui.allocate_new_ui(
+        let nested = ui.scope_builder(
             UiBuilder::new()
                 .id_salt(("layername_edit", idx))
                 .max_rect(Rect::from_min_size(pos2(nx, ny), vec2(nw, nh)))
@@ -1179,7 +1179,7 @@ fn row(
             pos2(ox + layout.vol_x(), y1 + 5.0 * u),
             vec2(GLYPH_HIT_W, GLYPH_HIT_H * u),
         );
-        let resp = ui.interact(hit, Id::new(("layervol", idx)), Sense::drag());
+        let resp = ui.interact(hit, Id::unique(("layervol", idx)), Sense::drag());
         let active = resp.hovered() || resp.dragged();
         let (started, dragged, stopped, delta) = (
             resp.drag_started(),
@@ -1259,7 +1259,7 @@ fn row(
             pos2(ox + layout.pan_x(), y1 + 5.0 * u),
             vec2(GLYPH_HIT_W, GLYPH_HIT_H * u),
         );
-        let resp = ui.interact(hit, Id::new(("layerpan", idx)), Sense::drag());
+        let resp = ui.interact(hit, Id::unique(("layerpan", idx)), Sense::drag());
         let active = resp.hovered() || resp.dragged();
         let (started, dragged, stopped, delta) = (
             resp.drag_started(),
@@ -1737,7 +1737,7 @@ fn show_layers_text(state: &mut EditorState, ui: &mut Ui) {
         if let Some(mut text) = inline {
             let re = ui.add(TextEdit::singleline(&mut text).desired_width(64.0));
             // 只在刚开框的那一帧抢焦点，否则「失焦即提交」根本不会被触发。
-            let focus_id = Id::new("tempo_input_focus");
+            let focus_id = Id::unique("tempo_input_focus");
             let had_focus = ui
                 .ctx()
                 .data(|d| d.get_temp::<bool>(focus_id))

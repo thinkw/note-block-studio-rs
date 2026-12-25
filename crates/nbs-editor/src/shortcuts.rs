@@ -254,7 +254,7 @@ pub fn collect_shortcuts(state: &EditorState, ctx: &Context) -> Vec<Command> {
             out.push(zoom_down.clone());
         }
         if ctrl {
-            let wheel = i.raw_scroll_delta.y;
+            let wheel = crate::wheel_delta(i).y;
             if wheel > 0.0 {
                 out.push(zoom_up);
             } else if wheel < 0.0 {
@@ -640,7 +640,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = Vec::new();
-            let _ = ctx.run(raw, |c| out = collect_shortcuts(state, c));
+            let _ = crate::test_frame(&ctx, raw, |c| out = collect_shortcuts(state, c.ctx()));
             out
         };
         let none = egui::Modifiers::NONE;
@@ -696,7 +696,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let _ = ctx.run(raw, |c| out = collect_shortcuts(state, c));
+        let _ = crate::test_frame(&ctx, raw, |c| out = collect_shortcuts(state, c.ctx()));
         out
     }
 
@@ -1023,7 +1023,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = Vec::new();
-            let _ = ctx.run(raw, |c| out = collect_shortcuts(&state, c));
+            let _ = crate::test_frame(&ctx, raw, |c| out = collect_shortcuts(&state, c.ctx()));
             out
         };
         let at_piano = Event::PointerMoved(egui::pos2(400.0, 550.0));
@@ -1306,7 +1306,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let _ = ctx.run(raw, |c| out = collect_shortcuts(state, c));
+        let _ = crate::test_frame(&ctx, raw, |c| out = collect_shortcuts(state, c.ctx()));
         out
     }
 

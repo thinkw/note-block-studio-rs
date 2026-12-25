@@ -141,7 +141,7 @@ impl Diag {
                     ));
                 }
             }
-            (i.raw_scroll_delta, i.smooth_scroll_delta, wheels)
+            (nbs_editor::wheel_delta(i), i.smooth_scroll_delta, wheels)
         });
         let (raw, smooth, wheels) = snap;
         if raw != Vec2::ZERO {

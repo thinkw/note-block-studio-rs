@@ -5508,8 +5508,8 @@ mod tests {
         let ctx = Context::default();
         let mut state = state_with(Song::new());
         state.prefs.window_scale = Some(2.0);
-        let _ = ctx.run(raw_input(), |c| state.tick_transport(c));
-        let out = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let _ = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
+        let out = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         assert_eq!(
             out.pixels_per_point, 1.0,
             "chrome 保持系统原生尺寸，不动 zoom"
@@ -5519,8 +5519,8 @@ mod tests {
         assert!(state.canvas_hires, "2.0 > 1.25 触发原版的 hires 贴图档");
         // 「重置」存回 None，必须真的退回系统倍率，不然按下去没反应。
         state.prefs.window_scale = None;
-        let _ = ctx.run(raw_input(), |c| state.tick_transport(c));
-        let out = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let _ = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
+        let out = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         assert_eq!(out.pixels_per_point, 1.0);
         assert_eq!(state.viewport.scale, 1.0, "重置后画布退回出厂缩放");
         assert!(!state.canvas_hires, "1.0 ≤ 1.25 退回普通贴图");
@@ -5535,20 +5535,20 @@ mod tests {
         let mut state = state_with(Song::new());
         state.prefs.note_text_min_percent = 50;
         state.prefs.window_scale = Some(0.5);
-        let _ = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let _ = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         assert!(!state.hide_note_text, "50% 等于出厂阈值，字照画");
         state.prefs.window_scale = Some(0.4);
-        let _ = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let _ = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         assert!(state.hide_note_text, "40% 低于阈值，格内文字收掉");
         state.prefs.note_text_min_percent = 0;
-        let _ = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let _ = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         assert!(!state.hide_note_text, "阈值填 0 = 永不收字");
         state.prefs.window_scale = Some(2.0);
         state.prefs.note_text_min_percent = 100;
-        let _ = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let _ = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         assert!(!state.hide_note_text, "放大到 200% 更不会触发");
         state.prefs.window_scale = Some(1.0);
-        let _ = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let _ = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         assert!(!state.hide_note_text, "100% 正是阈值本身，照画");
     }
 
@@ -5720,8 +5720,8 @@ mod tests {
         let mut state = state_with(Song::new());
         state.scrub = 1; // 按住快进，和播放一样是连续重绘的来源
                          // 头两帧 egui 自己会补一次立即重绘（字体、outstanding 计数），先跑掉。
-        let _ = ctx.run(raw_input(), |c| state.tick_transport(c));
-        let _ = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let _ = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
+        let _ = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         for (rate, fps) in [
             (0u8, 30.0f64),
             (1, 60.0),
@@ -5730,7 +5730,7 @@ mod tests {
             (4, 240.0),
         ] {
             state.prefs.refresh_rate = rate;
-            let out = ctx.run(raw_input(), |c| state.tick_transport(c));
+            let out = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
             let got = out
                 .viewport_output
                 .iter()
@@ -5837,7 +5837,7 @@ mod tests {
 
     /// 跑一帧，取这一帧交给平台层的窗口图标命令。
     fn icon_command(ctx: &Context, state: &mut EditorState) -> Option<egui::IconData> {
-        let out = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let out = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         root_commands(&out).iter().find_map(|cmd| match cmd {
             egui::ViewportCommand::Icon(Some(icon)) => Some((**icon).clone()),
             _ => None,
@@ -5869,7 +5869,7 @@ mod tests {
         );
         assert_eq!(new.rgba.len(), 256 * 256 * 4);
         // 同一档位不该每帧重发：原版只在值变化时打开重发窗口。
-        let out = ctx.run(raw_input(), |c| state.tick_transport(c));
+        let out = crate::test_frame(&ctx, raw_input(), |c| state.tick_transport(c.ctx()));
         assert!(
             !root_commands(&out)
                 .iter()

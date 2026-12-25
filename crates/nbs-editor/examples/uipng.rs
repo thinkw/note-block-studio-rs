@@ -63,18 +63,9 @@ struct Tex {
 fn to_tex(img: &ImageData) -> Tex {
     match img {
         ImageData::Color(ci) => Tex {
-            w: ci.size[0],
-            h: ci.size[1],
-            px: ci.pixels.clone(),
-        },
-        ImageData::Font(f) => Tex {
-            w: f.size[0],
-            h: f.size[1],
-            px: f
-                .pixels
-                .iter()
-                .map(|a| Color32::from_white_alpha((*a * 255.0).clamp(0.0, 255.0) as u8))
-                .collect(),
+            w: ci.resolution()[0],
+            h: ci.resolution()[1],
+            px: ci.pixels().to_vec(),
         },
     }
 }
@@ -592,7 +583,7 @@ fn main() -> Result<(), String> {
                 *slot = input.time.unwrap_or(0.0) - e;
             }
         }
-        let out = ctx.run(input, |c| nbs_editor::show(c, &mut state));
+        let mut out = ctx.run_ui(input, |c| nbs_editor::show(c, &mut state));
         if pan_probe {
             let delay = out
                 .viewport_output
@@ -623,17 +614,20 @@ fn main() -> Result<(), String> {
             );
         }
         for (id, delta) in &out.textures_delta.set {
-            apply_delta(&mut texs, *id, delta);
+            for part in delta {
+                apply_delta(&mut texs, *id, part);
+            }
         }
         for id in &out.textures_delta.free {
             texs.remove(id);
         }
+        out.textures_delta.clear();
         let shapes = out.shapes;
         if dump && frame + 1 == frames {
             eprintln!(
                 "visuals: window_fill {:?} panel_fill {:?}",
-                ctx.style().visuals.window_fill,
-                ctx.style().visuals.panel_fill,
+                ctx.global_style().visuals.window_fill,
+                ctx.global_style().visuals.panel_fill,
             );
             // shapes 的序号就是最终绘制顺序：按序列出所有大块矩形，查窗口底色有没有画。
             fn walk(sh: &egui::Shape, path: &str, n: &mut usize, clip: Rect) {
@@ -731,6 +725,17 @@ fn main() -> Result<(), String> {
     });
 
     for (tn, cp) in prims.iter().enumerate() {
+        if let Primitive::Clear(rect) = &cp.primitive {
+            let r = rect.intersect(cp.clip_rect) * ppp;
+            let left = (r.min.x.round() as usize).min(pw);
+            let right = (r.max.x.round() as usize).min(pw);
+            if left < right {
+                for y in (r.min.y.round() as usize)..(r.max.y.round() as usize).min(ph) {
+                    sfb[(y * pw + left) * NS..(y * pw + right) * NS].fill(Color32::TRANSPARENT);
+                }
+            }
+            continue;
+        }
         let Primitive::Mesh(mesh) = &cp.primitive else { continue };
         let clip = cp.clip_rect * ppp;
         let x0 = (clip.min.x.max(0.0)) as usize;

@@ -21,13 +21,12 @@
 //! 时钟一律由 `FrameClock` 钉死（每帧 +1/fps），不跟墙上时间走，所以导出快慢不会
 //! 改变画面节奏——实时录屏「越录越慢」那个坑在这里从根上不存在。
 
-use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use egui::{Color32, Context, Event, UserData, Vec2, ViewportClass, ViewportCommand};
+use egui::{Color32, Context, Vec2, ViewportClass, ViewportCommand};
 use nbs_editor::fx::window::{FxWindowShared, FrameClock};
 use nbs_editor::EditorState;
 
@@ -312,45 +311,19 @@ impl Sink {
     }
 }
 
-/// egui 回读的是「预乘 + 线性混合之后再 sRGB 编码」的像素（`half-green 128` 实测读回
-/// `#00_BC_00_80`），而 PNG / ProRes 要直通 alpha，所以按同一把 gamma 曲线反着算：
-/// `enc(dec(R) / a)`。alpha 本身是直通的，原样保留。
-fn to_straight(src: &[Color32], dec: &[f32], enc: &[u8], dst: &mut Vec<u8>) {
+/// Glow 0.38 returns premultiplied sRGBA. FFmpeg and PNG need straight alpha.
+fn to_straight(src: &[Color32], dst: &mut Vec<u8>) {
     dst.clear();
     dst.reserve(src.len() * 4);
     for color in src {
-        let [r, g, b, a] = color.to_array();
-        match a {
-            0 => dst.extend_from_slice(&[0, 0, 0, 0]),
-            255 => dst.extend_from_slice(&[r, g, b, 255]),
-            alpha => {
-                let weight = f32::from(alpha) / 255.0;
-                for channel in [r, g, b] {
-                    let linear = (dec[channel as usize] / weight).clamp(0.0, 1.0);
-                    let step = (linear * 4096.0) as usize;
-                    dst.push(enc[step.min(4095)]);
-                }
-                dst.push(alpha);
-            }
-        }
+        let rgba = if color.a() == 0 { [0; 4] } else { color.to_srgba_unmultiplied() };
+        dst.extend_from_slice(&rgba);
     }
 }
 
-fn gamma_tables() -> (Vec<f32>, Vec<u8>) {
-    let dec: Vec<f32> = (0..256)
-        .map(|v| {
-            let c = v as f32 / 255.0;
-            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-        })
-        .collect();
-    let enc: Vec<u8> = (0..4096)
-        .map(|i| {
-            let c = i as f32 / 4096.0;
-            let e = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-            (e.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-        })
-        .collect();
-    (dec, enc)
+struct Readback {
+    requested: std::time::Instant,
+    receiver: std::sync::mpsc::Receiver<(usize, std::sync::Arc<egui::ColorImage>)>,
 }
 
 struct Export {
@@ -358,11 +331,8 @@ struct Export {
     window: FxWindowShared,
     job: Job,
     sink: Option<Sink>,
-    dec: Vec<f32>,
-    enc: Vec<u8>,
     scratch: Vec<u8>,
-    pending: VecDeque<usize>,
-    painted: usize,
+    readback: Option<Readback>,
     written: usize,
     total: usize,
     tps: f64,
@@ -377,23 +347,21 @@ impl Export {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    fn accept(&mut self, tag: Option<usize>, image: &egui::ColorImage) -> Result<(), String> {
-        let expect = self.pending.pop_front().ok_or("收到没有对应的回读（截图请求发重了？）")?;
-        if let Some(tag) = tag {
-            if tag != expect {
-                return Err(format!("回读帧号错位：请求 {expect}，收到 {tag}"));
-            }
+    fn accept(&mut self, tag: usize, image: &egui::ColorImage) -> Result<(), String> {
+        let expect = self.written;
+        if tag != expect {
+            return Err(format!("回读帧号错位：请求 {expect}，收到 {tag}"));
         }
-        if image.size[0] != self.job.width as usize || image.size[1] != self.job.height as usize {
+        if image.resolution()[0] != self.job.width as usize || image.resolution()[1] != self.job.height as usize {
             return Err(format!(
                 "回读尺寸 {}×{}，要的是 {}×{}",
-                image.size[0],
-                image.size[1],
+                image.resolution()[0],
+                image.resolution()[1],
                 self.job.width,
                 self.job.height
             ));
         }
-        to_straight(&image.pixels, &self.dec, &self.enc, &mut self.scratch);
+        to_straight(image.pixels(), &mut self.scratch);
         self.sink.as_mut().expect("sink 在收尾前一直在").write(&self.scratch)?;
         if self.job.qa.contains(&expect) {
             // QA 帧跟着产物词干走（`歌.mov` → `歌-qa-00300.png`）：以前固定叫
@@ -435,27 +403,27 @@ impl eframe::App for Export {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         if self.stopped {
             return;
         }
-        let shots: Vec<(Option<usize>, egui::ColorImage)> = ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Screenshot { image, user_data, .. } => {
-                        let tag = user_data.data.as_ref().and_then(|any| any.downcast_ref::<usize>().copied());
-                        Some((tag, image.as_ref().clone()))
+        if let Some(Readback { requested: start, receiver: rx }) = &self.readback {
+            match rx.try_recv() {
+                Ok((frame, image)) => {
+                    self.readback = None;
+                    if let Err(e) = self.accept(frame, &image) {
+                        self.stop(ctx, &e);
+                        return;
                     }
-                    _ => None,
-                })
-                .collect()
-        });
-        for (tag, image) in shots {
-            if let Err(e) = self.accept(tag, &image) {
-                self.stop(ctx, &e);
-                return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) if start.elapsed().as_secs() < 30 => {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                }
+                Err(_) => {
+                    self.stop(ctx, "Screenshot callback lost or timed out");
+                    return;
+                }
             }
         }
         if self.written >= self.total {
@@ -471,13 +439,26 @@ impl eframe::App for Export {
         // 先把物理尺寸摆正：逻辑尺寸 = 目标尺寸 / 当前 ppi，回读才正好是那么大。
         let ppi = ctx.pixels_per_point().max(0.5);
         let want = Vec2::new(self.job.width as f32 / ppi, self.job.height as f32 / ppi);
-        if (ctx.screen_rect().size() - want).length() > 0.5 {
+        if (ctx.content_rect().size() - want).length() > 0.5 {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(want));
             ctx.request_repaint();
             return;
         }
 
-        let frame = self.painted;
+        let frame = self.written;
+        // Glow processes viewport commands after painting. The screenshot
+        // captures the following pass, so advance the FX clock only on that pass.
+        if self.readback.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.readback = Some(Readback { requested: std::time::Instant::now(), receiver: rx });
+            let wake = ctx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = tx.send((frame, image));
+                wake.request_repaint();
+            });
+            ctx.request_repaint();
+            return;
+        }
         let seconds = self.job.from + frame as f64 / self.job.fps;
         self.window.set_frame_clock(Some(FrameClock {
             now: frame as f64 / self.job.fps,
@@ -493,10 +474,6 @@ impl eframe::App for Export {
         // `None`。所以补完必须把这份快照重取一次，否则键盘照样画不出来。
         self.window.sync_from_state(&self.state);
         self.window.paint(ctx, ViewportClass::Deferred);
-        ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::new(frame)));
-        self.pending.push_back(frame);
-        self.painted += 1;
-        ctx.request_repaint();
     }
 }
 
@@ -584,17 +561,13 @@ pub fn run(job: Job) -> eframe::Result<()> {
     };
     let window = FxWindowShared::new(state.fx.clone(), state.audio.clock(), &state);
     window.set_piano(job.piano_scale, job.draw_keyboard);
-    let (dec, enc) = gamma_tables();
     let app = Export {
         state,
         window,
         job,
         sink: Some(sink),
-        dec,
-        enc,
         scratch: Vec::new(),
-        pending: VecDeque::new(),
-        painted: 0,
+        readback: None,
         written: 0,
         total,
         tps,
@@ -626,6 +599,17 @@ pub fn run(job: Job) -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glow_readback_preserves_straight_alpha() {
+        let mut pixels = vec![255];
+        to_straight(&[
+            Color32::TRANSPARENT,
+            Color32::from_rgba_premultiplied(0, 128, 0, 128),
+            Color32::RED,
+        ], &mut pixels);
+        assert_eq!(pixels, [0, 0, 0, 0, 0, 255, 0, 128, 255, 0, 0, 255]);
+    }
 
     /// 界面那扇拼的命令行（`FxVideoOptions::cli_args`）必须读得回来，包括路径里带
     /// 反斜杠、JSON 里带引号这种最容易在 spawn 参数上翻车的形式。
