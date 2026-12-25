@@ -3030,9 +3030,10 @@ mod gui_window_tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.iter().any(|t| t == "first.nbs"), "{texts:?}");
-        assert!(texts.iter().any(|t| t == "second.nbs"), "{texts:?}");
-        click_text(&mut state, &ctx, "second.nbs");
+        // 标签条写歌名（文件名主干，不带后缀），与窗口标题同源。
+        assert!(texts.iter().any(|t| t == "first"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "second"), "{texts:?}");
+        click_text(&mut state, &ctx, "second");
         assert_eq!(state.active_tab(), Some(second_id));
 
         // 1440 宽、2 标签时 span=179，加号命中中心 = 7 + 2*179 + 14。
@@ -3372,7 +3373,8 @@ mod gui_window_tests {
 
         frame_out(&mut state, &ctx, base_input());
         let out = frame_out(&mut state, &ctx, base_input());
-        let at = text_center_if(&out.shapes, |t| t == "menu-second.nbs");
+        // 同上，标签条上的是文件名主干。
+        let at = text_center_if(&out.shapes, |t| t == "menu-second");
         secondary_click_point(&mut state, &ctx, at);
         frame(&mut state, &ctx);
         click_text(&mut state, &ctx, "关闭右侧歌曲");

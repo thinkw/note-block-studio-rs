@@ -3413,36 +3413,64 @@ impl EditorState {
     }
 
     pub fn song_title(&self) -> String {
-        // 原版 `update_window_caption.gml`：播放器只显示歌名加 " - Player Mode" 后缀
-        // （不能编辑，也没有脏标记）。
+        let name = song_display_name(&self.doc.song)
+            .unwrap_or_else(|| tr("Unsaved song", "新文件").to_string());
+        // 原版 `update_window_caption.gml`：播放器只显示主名加 " - Player Mode" 后缀
+        // （不能编辑，也没有脏标记，也不挂标签位置）。主名走 `song_display_name`，
+        // 2026-12-25 起那里是文件名主干优先——原版那串是歌名，这里属端口自加的偏离。
         if self.player {
-            let name = if self.doc.song.meta.name.is_empty() {
-                self.doc
-                    .song
-                    .filename
-                    .as_ref()
-                    .and_then(|p| p.file_stem())
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| tr("Untitled song", "无名歌曲").to_string())
-            } else {
-                self.doc.song.meta.name.clone()
-            };
             return format!("{name} - Player Mode");
         }
-        let name = if self.doc.song.meta.name.is_empty() {
-            self.doc
-                .song
-                .filename
-                .as_ref()
-                .and_then(|p| p.file_stem())
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| tr("Untitled song", "无名歌曲").to_string())
+        let pos = self.tab_position();
+        // 脏标记：单格时沿用原版的「主名 * — nbs-rust」；挂了位置就紧贴括号，
+        // 与 2026-12-23 拍板的样例 `Idoratrize World（2/5）* — nbs-rust` 一致。
+        let mark = if !self.doc.song.dirty {
+            ""
+        } else if pos.is_empty() {
+            " *"
         } else {
-            self.doc.song.meta.name.clone()
+            "*"
         };
-        let mark = if self.doc.song.dirty { " *" } else { "" };
-        format!("{name}{mark} — nbs-rust")
+        format!("{name}{pos}{mark} — nbs-rust")
     }
+
+    /// 窗口标题里的「（第几格/共几格）」。只有一格时不写：那时标签条根本不出现，
+    /// 每扇窗口都挂个 1/1 只是噪音。
+    fn tab_position(&self) -> String {
+        let total = self.store.len();
+        if total < 2 {
+            return String::new();
+        }
+        let nth = self
+            .store
+            .active()
+            .and_then(|id| self.store.index_of(id))
+            .map_or(1, |i| i + 1);
+        format!("（{nth}/{total}）")
+    }
+}
+
+/// 标签条、窗口标题、MCP `list_tabs` 共用的那一串歌名：**文件名主干**优先（不带后缀），
+/// 没落盘才退到歌内名字，两样都空返回 `None`，由调用方各自补「新文件」或 MIDI 名。
+///
+/// 2026-12-23 拍板同源：以前标签条写带后缀的文件名、窗口标题写歌内名字，同一格在
+/// 两个地方长两个样，用户没法把标题栏那串认成自己正站在的那一格。
+///
+/// 2026-12-25 把优先级翻过来（端口自加，用户拍板）：从同一首原曲另存出来的一批文件，
+/// 歌内名字全是一样的（实测 `.work/idoratrize/mix26/*.nbs` 十一首的歌内名字清一色
+/// `Idoratrize World`，区分只落在文件名上），歌内名字优先会让一排标签全挤成同一个样。
+/// 代价是偏离原版 `update_window_caption.gml` 的「标题 = 歌名」。
+pub fn song_display_name(song: &nbs_core::model::Song) -> Option<String> {
+    if let Some(stem) = song
+        .filename
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(stem);
+    }
+    (!song.meta.name.is_empty()).then(|| song.meta.name.clone())
 }
 
 /// 缩放档位表：原版 `control_draw.gml:736-751` 的 `else if` 链（两端 0.5/4），
@@ -3859,16 +3887,66 @@ mod tests {
     }
 
     /// 原版 `update_window_caption.gml`：播放器标题 = 歌名 + " - Player Mode"，
-    /// 无歌名退回文件名主干。
+    /// 后缀照旧；主名与标签条同源（2026-12-25 起文件名主干优先），两样都没有写「新文件」。
     #[test]
     fn player_mode_title_carries_the_suffix() {
+        let _prefs = crate::isolate_prefs();
+        let _lang = crate::LangGuard::set(1);
         let mut st = EditorState::for_test();
         st.player = true;
         st.doc.song.meta.name = "Demo".into();
         assert_eq!(st.song_title(), "Demo - Player Mode");
-        st.doc.song.meta.name.clear();
         st.doc.song.filename = Some(std::path::PathBuf::from("C:/songs/my song.nbs"));
         assert_eq!(st.song_title(), "my song - Player Mode");
+        st.doc.song.meta.name.clear();
+        assert_eq!(st.song_title(), "my song - Player Mode");
+        st.doc.song.filename = None;
+        assert_eq!(st.song_title(), "新文件 - Player Mode");
+    }
+
+    /// 2026-12-23 拍板：窗口标题与标签条同源；多标签时再带上「（第几格/共几格）」。
+    /// 单格不挂位置——那时标签条根本不出现，挂个 1/1 只是噪音。
+    /// 2026-12-25 翻优先级：落了盘就认文件名主干，歌内名字只兜没落盘那一段。
+    #[test]
+    fn window_title_names_the_song_and_says_which_tab_it_is() {
+        let _prefs = crate::isolate_prefs();
+        let _lang = crate::LangGuard::set(1);
+        let mut st = EditorState::for_test();
+        st.doc.song.meta.name = "Idoratrize World".into();
+        assert_eq!(st.song_title(), "Idoratrize World — nbs-rust");
+
+        let second = st.push_tab(named_song("Bravo"));
+        let third = st.push_tab(named_song("Charlie"));
+        assert_eq!(st.song_title(), "Idoratrize World（1/3） — nbs-rust");
+        assert!(st.switch_tab(second));
+        assert_eq!(st.song_title(), "Bravo（2/3） — nbs-rust");
+        assert!(st.switch_tab(third));
+        assert_eq!(st.song_title(), "Charlie（3/3） — nbs-rust");
+
+        // 脏标记跟在位置后面，顺序与用户拍板的样例一致。
+        st.doc.song.dirty = true;
+        assert_eq!(st.song_title(), "Charlie（3/3）* — nbs-rust");
+
+        // 文件名压过歌内名字：同一首原曲另存出来的那批文件靠这一条才分得开。
+        st.doc.song.meta.name = "Idoratrize World".into();
+        st.doc.song.filename =
+            Some(std::path::PathBuf::from("D:/mix26/Idoratrize World - 4x Guitar C Full.nbs"));
+        st.doc.song.dirty = false;
+        assert_eq!(
+            st.song_title(),
+            "Idoratrize World - 4x Guitar C Full（3/3） — nbs-rust"
+        );
+
+        // 没落盘的格写「新文件」，与标签条同一串（以前这里写「无名歌曲」）。
+        st.doc.song.meta.name.clear();
+        st.doc.song.filename = None;
+        assert_eq!(st.song_title(), "新文件（3/3） — nbs-rust");
+    }
+
+    fn named_song(name: &str) -> nbs_core::model::Song {
+        let mut song = nbs_core::model::Song::new();
+        song.meta.name = name.into();
+        song
     }
 
     /// 播放器档 autosave 门：脏歌 + 备份间隔到了也不刷新计时器（不写备份）。

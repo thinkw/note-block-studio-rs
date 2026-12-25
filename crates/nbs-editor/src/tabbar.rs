@@ -59,16 +59,23 @@ fn tab_title(state: &EditorState, id: SongId) -> String {
     } else {
         &state.store.parked_doc(id).expect("标签存在").song
     };
-    if let Some(path) = &song.filename {
-        return path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    // 与窗口标题同源（`state::song_display_name`）：文件名主干优先，没落盘退回歌内名字。
+    if let Some(name) = crate::state::song_display_name(song) {
+        return name;
     }
     if state.player && !state.midi_file.is_empty() {
         return state.midi_file.clone();
     }
     tr("Unsaved song", "新文件").to_string()
+}
+
+/// 跟在名字后面的脏标记。Fluent 主题不画它——那一档靠关闭按钮上的小花表示脏。
+fn dirty_suffix(th: &Theme, dirty: bool) -> &'static str {
+    if th.kind != ThemeKind::Fluent && dirty {
+        "*"
+    } else {
+        ""
+    }
 }
 
 fn truncate_title(p: &egui::Painter, title: &str, suffix: &str, width: f32) -> String {
@@ -335,6 +342,25 @@ pub fn show(state: &mut EditorState, ctx: &egui::Context) {
                         pos: ui.ctx().pointer_hover_pos().unwrap_or(tab_rect.min),
                     });
                 }
+                // 标签条上那串是按宽度截断过的；指针停在标签上当帧就浮出 tooltip 写没截断的
+                // 全名（2026-12-25 拍板「放上去就弹」）。所以不走 `on_hover_text`：那条要过
+                // egui 的 `should_show_hover_ui` 闸门，其中 `interaction.tooltip_delay`
+                // 默认半秒，而全局样式在用户切主题时会被 `Theme::apply` 整份重写。
+                // `show_tooltip_text` 是即时通道，闸门自己补齐：拖拽重排中、右键菜单开着、
+                // 以及刚点完这格（切歌）的零点一秒内都不弹，与 egui 自己的取舍一致。
+                if input_open && state.tab_menu.is_none() && state.tab_drag.is_none() {
+                    let just_clicked = ui.input(|i| {
+                        i.pointer.time_since_last_click()
+                            < i.pointer.time_since_last_movement() + 0.1
+                    });
+                    if tab_resp.hovered() && !just_clicked {
+                        tab_resp.show_tooltip_text(format!(
+                            "{}{}",
+                            tab.title,
+                            dirty_suffix(&th, tab.dirty)
+                        ));
+                    }
+                }
             }
 
             let new_x = 7.0 + count as f32 * span;
@@ -502,11 +528,7 @@ fn draw_tab(
         );
     }
 
-    let suffix = if th.kind != ThemeKind::Fluent && tab.dirty {
-        "*"
-    } else {
-        ""
-    };
+    let suffix = dirty_suffix(th, tab.dirty);
     let text_width = span - 40.0 - 15.0 * (th.kind == ThemeKind::Fluent) as i32 as f32;
     let title = truncate_title(p, &tab.title, suffix, text_width.max(0.0));
     let text_y = match th.kind {
@@ -702,6 +724,150 @@ mod tests {
         egui::containers::panel::PanelState::load(ctx, Id::new(id))
             .unwrap_or_else(|| panic!("面板 {id} 这帧没画"))
             .rect
+    }
+
+    /// 标签条与窗口标题同源（2026-12-23 拍板）：写歌内名字，带后缀的文件名不再上标签条。
+    #[test]
+    fn tab_strip_writes_the_same_name_as_the_window_title() {
+        let _prefs = crate::isolate_prefs();
+        let _lang = crate::LangGuard::set(1);
+        let mut state = EditorState::for_test();
+        let home = state.active_tab().expect("启动就有台前标签");
+
+        state.doc.song.meta.name = "Idoratrize World".into();
+        state.doc.song.filename = Some(std::path::PathBuf::from("C:/songs/whatever.nbs"));
+        // 2026-12-25 翻优先级：落了盘就认文件名主干，哪怕歌内名字已经填了——同一首原曲
+        // 另存出来的一批文件歌内名字全是一样，靠这条才分得开（窗口标题写同一串）。
+        assert_eq!(tab_title(&state, home), "whatever");
+        assert_eq!(state.song_title(), "whatever — nbs-rust");
+
+        // 没落盘：退回歌内名字。
+        state.doc.song.filename = None;
+        assert_eq!(tab_title(&state, home), "Idoratrize World");
+
+        // 两样都没有：「新文件」，窗口标题写的是同一串。
+        state.doc.song.meta.name.clear();
+        assert_eq!(tab_title(&state, home), "新文件");
+        assert_eq!(state.song_title(), "新文件 — nbs-rust");
+
+        // 后台标签读的是它自己那份文档，不跟台前串。
+        let mut bravo = nbs_core::model::Song::new();
+        bravo.meta.name = "Bravo".into();
+        let other = state.push_tab(bravo);
+        assert_eq!(tab_title(&state, other), "Bravo");
+        assert_eq!(tab_title(&state, home), "新文件");
+    }
+
+    /// 指针移到标签上就浮出全名，不等任何延迟：标签条上那串按宽度砍过，全名只在
+    /// tooltip 里出现。用例把 egui 的 `interaction.tooltip_delay` 钉到一小时，并且分帧
+    /// 连发位移喂出速度样本（单发一个 `PointerMoved` 会被当成一直是静的，那样延迟闸门
+    /// 自己就放行、钉了也白钉），这样换回带闸门的 `on_hover_text` 就真的弹不出来——
+    /// 「放上去就弹」是 2026-12-25 拍的板。
+    #[test]
+    fn hovering_a_tab_reveals_the_full_name() {
+        let _prefs = crate::isolate_prefs();
+        let _lang = crate::LangGuard::set(1);
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        // 开机那扇欢迎窗挂着时标签条整个不收输入（`input_open` 为假），tooltip 也就不会弹；
+        // 这里量的是标签条自己的悬停，先把窗关掉。
+        state.window = None;
+        state.theme.apply(&ctx);
+        // 全局延迟钉到一小时：只有即时通道能在这条下还弹出全名。
+        ctx.style_mut(|s| s.interaction.tooltip_delay = 3600.0);
+        crate::fonts::warm_up(&ctx);
+        state.icons.ensure(&ctx);
+
+        let full = "Idoratrize World (Ultra Mix Master Edition)";
+        state.doc.song.meta.name = full.into();
+        let home = state.active_tab().expect("启动就有台前标签");
+        let mut bravo = nbs_core::model::Song::new();
+        bravo.meta.name = "Bravo".into();
+        state.push_tab(bravo);
+
+        // 跑一帧（顺带把这一帧的时钟摆到 t 秒），把这帧画出来的文字捞回来。写成函数而不是
+        // 闭包：后面还要改 `state`（把右键菜单打开），闭包会把 `state` 一直借着不放。
+        fn frame_texts(
+            ctx: &egui::Context,
+            state: &mut EditorState,
+            events: Vec<egui::Event>,
+            t: f64,
+        ) -> Vec<String> {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1440.0, 900.0),
+                )),
+                time: Some(t),
+                ..Default::default()
+            };
+            input.events = events;
+            let out = ctx.run(input, |ctx| {
+                let _lock = crate::frame_lock();
+                crate::show(ctx, state);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        // egui 的 Area 第一帧走 sizing pass，内容按 invisible 处理（一个图元都不出），
+        // 第二帧才真画。标签条那个 Area 正是这样，所以先空跑一帧热身再量。
+        frame_texts(&ctx, &mut state, vec![], 0.0);
+
+        // 不悬停：标签条上只有截断过的那串，全名不出现。
+        let plain = frame_texts(&ctx, &mut state, vec![], 0.02);
+        assert!(
+            plain.iter().any(|t| t.ends_with("...")),
+            "长名字应当被截断：{plain:?}"
+        );
+        assert!(
+            !plain.iter().any(|t| t == full),
+            "没悬停时不该冒出全名：{plain:?}"
+        );
+
+        // 指针从标签条的空白段扫进第 1 格（1440 宽两格 → span=179，第 1 格 x=6..184、
+        // y=26..55，「+」在 365..395，再往右是空白）。必须分帧连发，而且**头几帧要落在
+        // 不会冒 tooltip 的空白处**：egui 的速度样本要三个点以上、时间跨度大于 0.01 秒才
+        // 非零，一进场就落在标签上的话，那一帧的 `time_since_last_movement` 仍是无穷大，
+        // 带闸门的写法照样当场放行，用例就分不出「即时」和「等一下」（上一版白测就在这）。
+        for (k, x) in [900.0f32, 500.0, 60.0].into_iter().enumerate() {
+            frame_texts(
+                &ctx,
+                &mut state,
+                vec![egui::Event::PointerMoved(egui::pos2(x, 38.0))],
+                0.06 + 0.02 * k as f64,
+            );
+        }
+        // tooltip 自己也是个 Area，创建那一帧同样只量尺寸，所以再跑一帧才量得到字。
+        // 延迟已经钉到一小时：带闸门的 `on_hover_text` 在这一帧拿不到全名，
+        // 即时通道才拿得到——把生产代码换回 `on_hover_text`，这条就会红。
+        let hovered = frame_texts(&ctx, &mut state, vec![], 0.14);
+        assert!(
+            hovered.iter().any(|t| t == full),
+            "悬停没浮出全名：{hovered:?}"
+        );
+
+        // 右键菜单开着时不弹：菜单就压在指针旁边，tooltip 再叠上去会挡住菜单项。
+        state.tab_menu = Some(crate::state::TabMenu {
+            id: home,
+            pos: egui::pos2(60.0, 38.0),
+        });
+        frame_texts(&ctx, &mut state, vec![], 0.16);
+        let menu_open = frame_texts(&ctx, &mut state, vec![], 0.18);
+        assert!(
+            !menu_open.iter().any(|t| t == full),
+            "菜单开着时不该再弹全名 tooltip：{menu_open:?}"
+        );
+
+        // 按住标签准备拖拽重排时也不弹（`state.tab_drag` 那道闸门）——这条没在这里测：
+        // 手工塞的 `TabDrag` 会在 `show()` 开头被「没有按键按下」判成取消（150 行的
+        // `(!down && !released)`），而真发一个按下事件又得把 `RawInput.time` 摆准，
+        // 否则先压住它的是「刚点过」那道闸门，测到的就不是拖拽这道。
     }
 
     /// 多标签时工具栏自己也要下移（v3.12 control_draw.gml:1895 `20 + song_tab_offset`），

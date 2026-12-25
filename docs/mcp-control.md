@@ -187,7 +187,7 @@ MCP 那一侧的 `isError`：**两层里任何一层答「不」，`isError` 都
 
 - 请求信封新增可选 `tab`。`{"id":稳定会话号}` 或 `{"index":标签条位置}` 二选一；两个都给或都不给回 `bad_argument`。省略 `tab` 的旧调用仍打当前标签。
 - `id` 只在标签关闭时失效，重排不影响；`index` 从 0 起算，重排后会指向别的标签。长期持有引用用 `id`，关闭后的引用回 `tab_gone`，不要当 `rev_conflict` 重试。
-- `list_tabs` 返回每首的 `id/index/title/filename/dirty/rev/total_blocks/song_length/layer_count` 与 `active_tab`；`switch_tab` 切标签并停播；`close_tab` 关闭指定标签。
+- `list_tabs` 返回每首的 `id/index/title/filename/dirty/rev/total_blocks/song_length/layer_count` 与 `active_tab`；`switch_tab` 切标签并停播；`close_tab` 关闭指定标签。`title` 与标签条、窗口标题同源（2026-12-23 起）：文件名主干优先（不带后缀），没落盘退回歌内名字，两样都空写「新文件」（优先级 2026-12-25 翻过一次）；带后缀的完整路径看 `filename`。
 - `get_snapshot/get_notes/get_layers/get_selection/get_history/get_instruments` 接受 `tab`。读后台标签不切歌、不重算音频或特效；后台快照的 `playhead/playing/modal_count` 为 `null`，`active_tab` 与 `tabs` 仍描述真实标签条。
 - 后台**文档级写默认关闭**。设置页「允许修改后台标签」开启后，`set_notes/remove_cells/batch_field/transpose/select/place_selection/layer_*/set_meta/undo/redo` 可带 `tab + expect_rev` 执行；历史与撤销仍走各标签自己的 `Document`，不动当前标签的音频/特效缓存。
 - 播放、seek、文件、导入导出、任务和 `run_action` 等全局/交互操作打后台标签回 `requires_active_tab`，任何档位都不放开。
