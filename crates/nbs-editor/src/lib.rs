@@ -2766,12 +2766,41 @@ mod gui_window_tests {
 
         dispatch(&mut state, commands::Command::Exit, &ctx);
         frame(&mut state, &ctx);
+        let labels = drawn_texts(&mut state, &ctx);
+        assert!(labels.iter().any(|text| text == "保存"));
+        assert!(labels.iter().any(|text| text == "不保存"));
+        press_key(&mut state, &ctx, egui::Key::Escape);
+        assert!(state.quit.is_none() && !state.quit_confirmed);
+        assert_eq!(state.active_tab(), Some(home));
+        assert_eq!(state.store.len(), 2);
+
+        dispatch(&mut state, commands::Command::Exit, &ctx);
+        assert!(state.doc.song.dirty && state.doc.song.has(4, 0));
+        frame(&mut state, &ctx);
         click_text(&mut state, &ctx, "取消");
         assert!(state.modals.is_empty());
         assert!(state.quit.is_none());
         assert!(!state.quit_confirmed);
         assert_eq!(state.store.len(), 2);
         assert_eq!(state.active_tab(), Some(home));
+    }
+
+    #[test]
+    fn quit_enter_opens_save_as_and_cancel_keeps_edits() {
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        state.theme.apply(&ctx);
+        state.window = None;
+        state.doc.song.set(4, 0, nbs_core::Note::new(0, 48));
+        dispatch(&mut state, commands::Command::Exit, &ctx);
+        frame(&mut state, &ctx);
+        press_key(&mut state, &ctx, egui::Key::Enter);
+        assert!(state.quit.as_ref().unwrap().awaiting_save.is_some());
+        assert_eq!(state.window, Some(WindowKind::FileSave));
+        press_key(&mut state, &ctx, egui::Key::Escape);
+        assert!(state.quit.is_none() && !state.quit_confirmed);
+        assert!(state.doc.song.dirty && state.doc.song.has(4, 0));
     }
 
     /// 真点鼠标走完原版 Schematic 导出流程：菜单 → `calculate_size()` 的提问 →

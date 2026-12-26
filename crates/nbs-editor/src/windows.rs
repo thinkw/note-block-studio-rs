@@ -199,7 +199,10 @@ pub fn show_windows(state: &mut EditorState, ctx: &Context) {
         open = false;
     }
     if !open {
-        if kind == WindowKind::MidiImport && state.transcription.import_from_preview {
+        if matches!(kind, WindowKind::FileOpen | WindowKind::FileSave) {
+            // 叉和 Esc 必须与文件框的取消按钮一样，撤销挂起的退出或关标签操作。
+            state.emit(Command::CloseWindow);
+        } else if kind == WindowKind::MidiImport && state.transcription.import_from_preview {
             state.emit(Command::MidiImportCancel);
         } else {
             state.window = None;
@@ -273,8 +276,16 @@ fn show_modal(state: &mut EditorState, ctx: &Context, escape: bool) {
     let Some(modal) = state.modals.items.front().cloned() else {
         return;
     };
+    let quitting = matches!(state.modals.then, Some(Command::QuitSave(_)));
     let mut answer = None;
     let mut cancel = false;
+    if quitting {
+        // 退出确认优先接收 Esc，Enter 始终保存，避免焦点停在“不保存”上误触。
+        cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            answer = Some(true);
+        }
+    }
     let mut open = true;
     egui::Window::new(modal.title)
         .id(egui::Id::unique("nbs_modal"))
@@ -312,10 +323,12 @@ fn show_modal(state: &mut EditorState, ctx: &Context, escape: bool) {
                             if ui.button(tr("Cancel", "取消")).clicked() {
                                 cancel = true;
                             }
-                            if ui.button(tr("No", "否")).clicked() {
+                            let no = if quitting { tr("Don't save", "不保存") } else { tr("No", "否") };
+                            let yes = if quitting { tr("Save", "保存") } else { tr("Yes", "是") };
+                            if ui.button(no).clicked() {
                                 answer = Some(false);
                             }
-                            if ui.button(tr("Yes", "是")).clicked() {
+                            if ui.button(yes).clicked() {
                                 answer = Some(true);
                             }
                         }
@@ -323,6 +336,9 @@ fn show_modal(state: &mut EditorState, ctx: &Context, escape: bool) {
                 });
             });
         });
+    if quitting && !open {
+        cancel = true;
+    }
     if answer.is_none() && !cancel && (escape || !open) {
         // 点右上角的叉、或按 Escape：确认框算「确定」，提问框算「否」，三键框算「取消」。
         // 叉是系统标题栏画的，反编译 `libdlgmod` 看不到它的返回值，这里取的是

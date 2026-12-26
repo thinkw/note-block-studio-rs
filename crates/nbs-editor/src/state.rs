@@ -485,26 +485,16 @@ pub struct TabDrag {
     pub span: f32,
 }
 
-/// 原版两条退出链：`request_quit()` 可取消；原生窗口关闭走 `control_end()`，不能取消。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuitMode {
-    Request,
-    NativeClose,
-}
-
 /// 逐标签退出流程的现场（用户要求 #131）。
 #[derive(Clone, Debug)]
 pub struct QuitState {
-    pub mode: QuitMode,
     /// 原版从 `array_length(songs) - 1` 往下问，快照保证中途换标签也不丢顺序。
     pub tabs: Vec<crate::tabs::SongId>,
     pub next: usize,
     pub previous: Option<crate::tabs::SongId>,
-    /// 原版 `clear_backups`：只要有一首需要恢复，就保留所有标签的已有备份。
-    pub clear_backups: bool,
     /// 开始退出前按每首当时的文件名记下备份路径；另存为改文件名后仍要删原备份。
     pub backup_paths: Vec<PathBuf>,
-    /// 无文件名或重试另存为时，文件框还没回来。
+    /// 无文件名另存为时，文件框还没回来。
     pub awaiting_save: Option<crate::tabs::SongId>,
 }
 
@@ -547,7 +537,7 @@ impl ModalQueue {
         }
     }
 
-    /// 两键问句，但「否」也要继续走另一条路（原生关闭时「不保存」仍会退出）。
+    /// 两键问句，「否」也有独立的后续操作。
     pub fn yes_no(title: &'static str, text: &str, then: Command, then_no: Command) -> Self {
         Self {
             items: [Modal {

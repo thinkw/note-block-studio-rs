@@ -14,7 +14,7 @@ use nbs_core::{Document, Macro};
 
 use crate::state::{
     DialogAction, EditMode, EditorState, FileDialog, Flag, Modal, ModalButtons, ModalQueue,
-    PrefsFolder, QuitMode, WindowKind,
+    PrefsFolder, WindowKind,
 };
 use crate::theme::{Theme, ThemeKind};
 use crate::tr;
@@ -341,21 +341,15 @@ pub enum Command {
     Exit,
     /// 外部控制明确带 `discard_changes=true`：不问、不恢复，保持原有立即退出语义。
     ExitDiscard,
-    /// 原版 `request_quit()` / `control_end()` 的逐标签确认入口。
-    BeginQuit(crate::state::QuitMode),
     /// 当前标签的保存决定已办完，继续问下一首。
     QuitAdvance,
     /// 退出问句答「是」：有文件名就存回原文件，没有就另存为。
     QuitSave(crate::tabs::SongId),
-    /// 原生关闭恢复失败后的重试：一律另存为。
-    QuitRetrySave(crate::tabs::SongId),
     /// 不保存，继续退出（原版 `confirm` 返回 0）。
     QuitDiscard,
-    /// 原生关闭的恢复文件也写不下，用户选择放弃最新更改；已有备份仍保留。
-    QuitDiscardRecovery,
     /// 可取消的程序退出被取消，或保存失败：恢复原标签并留在编辑器里。
     QuitCancel,
-    /// 退出保存失败：程序退出就中止；原生关闭就尝试写恢复文件。
+    /// 退出保存失败时中止退出并保留修改。
     QuitSaveFailed(crate::tabs::SongId),
 }
 
@@ -530,9 +524,8 @@ fn quit_finish(state: &mut EditorState, ctx: &Context) {
             state.switch_tab(prev);
         }
     }
-    // 原版 control_end.gml:14-18：先做完所有保存决定，再统一删备份；两首标签
-    // 可能共用同一个备份名，所以只要有一首要恢复，就一首都不删（用户要求 #131）。
-    if !state.player && q.clear_backups {
+    // 全部标签确认后才清理备份，中途取消时保留所有备份。
+    if !state.player {
         for path in &q.backup_paths {
             let _ = std::fs::remove_file(path);
         }
@@ -547,11 +540,7 @@ fn quit_finish(state: &mut EditorState, ctx: &Context) {
 
 fn quit_prompt_next(state: &mut EditorState, ctx: &Context) {
     loop {
-        let Some((id, mode)) = state
-            .quit
-            .as_ref()
-            .and_then(|q| q.tabs.get(q.next).copied().map(|id| (id, q.mode)))
-        else {
+        let Some(id) = state.quit.as_ref().and_then(|q| q.tabs.get(q.next).copied()) else {
             quit_finish(state, ctx);
             return;
         };
@@ -576,20 +565,12 @@ fn quit_prompt_next(state: &mut EditorState, ctx: &Context) {
             continue;
         }
         let text = confirm_prompt_text(state, id, true);
-        state.modals = match mode {
-            QuitMode::Request => ModalQueue::yes_no_cancel(
-                tr("Confirm", "确定"),
-                &text,
-                Command::QuitSave(id),
-                Command::QuitDiscard,
-            ),
-            QuitMode::NativeClose => ModalQueue::yes_no(
-                tr("Confirm", "确定"),
-                &text,
-                Command::QuitSave(id),
-                Command::QuitDiscard,
-            ),
-        };
+        state.modals = ModalQueue::yes_no_cancel(
+            tr("Save changes", "保存更改"),
+            &text,
+            Command::QuitSave(id),
+            Command::QuitDiscard,
+        );
         return;
     }
 }
@@ -1113,7 +1094,6 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
             state.sync_loop_params();
         }
         Command::ToggleFollow => state.marker_follow = !state.marker_follow,
-        Command::Exit => dispatch(state, Command::BeginQuit(QuitMode::Request), ctx),
         Command::Transcription(action) => crate::transcription::handle(state, action),
         Command::ShowWindow(kind) => {
             // 原版 `anim_window_open`：`window != window_last` 时窗口重新做打开动画，
@@ -1433,24 +1413,14 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
         }
         Command::DialogCancelled => {
             state.pending_close_set = None;
-            // 退出流程的另存为取消 = `save_song` 返回 0：程序退出中止，原生关闭转恢复文件。
-            if let Some(id) = state.quit.as_ref().and_then(|q| q.awaiting_save) {
-                let cmd = if state
-                    .quit
-                    .as_ref()
-                    .is_some_and(|q| q.mode == QuitMode::Request)
-                {
-                    Command::QuitCancel
-                } else {
-                    Command::QuitSaveFailed(id)
-                };
-                dispatch(state, cmd, ctx);
+            if state.quit.as_ref().is_some_and(|q| q.awaiting_save.is_some()) {
+                dispatch(state, Command::QuitCancel, ctx);
                 return;
             }
             // 没挂在关标签上时是空操作。
             restore_previous_tab(state);
         }
-        Command::BeginQuit(mode) => {
+        Command::Exit => {
             if state.quit_confirmed {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
@@ -1472,11 +1442,9 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
                 .collect();
             let previous = state.store.active();
             state.quit = Some(crate::state::QuitState {
-                mode,
                 tabs,
                 next: 0,
                 previous,
-                clear_backups: true,
                 backup_paths,
                 awaiting_save: None,
             });
@@ -1511,84 +1479,11 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
                 dispatch(state, Command::OpenDialog(DialogAction::SaveSong), ctx);
             }
         }
-        Command::QuitRetrySave(id) => {
-            let current = state
-                .quit
-                .as_ref()
-                .and_then(|q| q.tabs.get(q.next).copied());
-            if current != Some(id) {
-                return;
-            }
-            if let Some(q) = &mut state.quit {
-                q.awaiting_save = Some(id);
-            }
-            // 原版 confirm_shutdown_song.gml:107：重试一律 save_song("")，不沿用旧文件名。
-            dispatch(state, Command::OpenDialog(DialogAction::SaveSong), ctx);
-        }
         Command::QuitDiscard => dispatch(state, Command::QuitAdvance, ctx),
-        Command::QuitDiscardRecovery => {
-            if let Some(q) = &mut state.quit {
-                q.clear_backups = false;
-            }
-            dispatch(state, Command::QuitAdvance, ctx);
-        }
         Command::QuitCancel => quit_cancel(state, false),
         Command::QuitSaveFailed(id) => {
-            let Some((mode, current)) = state
-                .quit
-                .as_ref()
-                .map(|q| (q.mode, q.tabs.get(q.next).copied()))
-            else {
-                return;
-            };
-            if current != Some(id) {
-                return;
-            }
-            if let Some(q) = &mut state.quit {
-                q.awaiting_save = None;
-            }
-            if mode == QuitMode::Request {
+            if state.quit.as_ref().and_then(|q| q.tabs.get(q.next)) == Some(&id) {
                 quit_cancel(state, true);
-                return;
-            }
-            state.window = None;
-            state.file_dialog = None;
-            // 原版 save_unsaved.gml：先把浮动选区落回歌曲，恢复文件才包含移动/复制中的音符。
-            if !state.doc.selection.is_empty() {
-                state.doc.place_selection();
-            }
-            match nbs_io::prefs::save_shutdown_recovery(&state.doc.song) {
-                Ok(path) => {
-                    if let Some(q) = &mut state.quit {
-                        q.clear_backups = false;
-                    }
-                    let path = path.display();
-                    let mut q = ModalQueue::message(
-                        tr("Unsaved song recovered", "已保留未保存的歌曲"),
-                        tr(
-                            "Note Block Studio is already closing. Your unsaved changes were saved to this recovery file:\n\n",
-                            "Note Block Studio 已进入退出流程。你的未保存更改已保存到以下恢复文件：\n\n",
-                        ),
-                    );
-                    q.items[0].text.push_str(&format!("{path}\n\n"));
-                    q.items[0].text.push_str(tr(
-                        "You can recover it the next time you open Note Block Studio.",
-                        "下次打开 Note Block Studio 时可以恢复此文件。",
-                    ));
-                    q.then = Some(Command::QuitAdvance);
-                    state.modals = q;
-                }
-                Err(_) => {
-                    state.modals = ModalQueue::yes_no(
-                        tr("Song not saved", "歌曲尚未保存"),
-                        tr(
-                            "Note Block Studio is already closing, but this song and a new recovery copy could not be saved.\n\nTry saving to another location?\n\nChoose No to exit without the latest changes. Existing recovery files will be kept.",
-                            "Note Block Studio 已进入退出流程，但无法保存此歌曲，也无法创建新的恢复副本。\n\n是否尝试保存到其他位置？\n\n选择“No”将退出并放弃最新更改。已有的恢复文件将被保留。",
-                        ),
-                        Command::QuitRetrySave(id),
-                        Command::QuitDiscardRecovery,
-                    );
-                }
             }
         }
         Command::ExitDiscard => {
@@ -5218,9 +5113,9 @@ mod tests {
         let _ = std::fs::remove_file(&out);
     }
 
-    /// 原生关闭用两键问句：没有取消键，答「否」仍继续退出，全部决定完成后删备份。
+    /// 逐首明确选择不保存后才完成退出并清理备份。
     #[test]
-    fn native_close_uses_two_buttons_and_discard_still_finishes() {
+    fn quit_explicit_discard_still_finishes() {
         let _prefs = crate::isolate_prefs();
         let ctx = Context::default();
         let _ = std::fs::remove_dir_all(nbs_io::prefs::Preferences::backup_dir());
@@ -5239,8 +5134,8 @@ mod tests {
             46,
         ));
 
-        dispatch(&mut state, Command::BeginQuit(QuitMode::NativeClose), &ctx);
-        assert_eq!(state.modals.items[0].buttons, ModalButtons::YesNo);
+        dispatch(&mut state, Command::Exit, &ctx);
+        assert_eq!(state.modals.items[0].buttons, ModalButtons::YesNoCancel);
         assert!(texts(&state)[0].contains("native_second_"));
         dispatch(&mut state, Command::AnswerModal(false), &ctx);
         assert!(texts(&state)[0].contains("native_first_"));
@@ -5250,107 +5145,30 @@ mod tests {
         assert!(!backup.exists());
     }
 
-    /// 原生关闭保存失败：写一份新恢复文件，并保留所有标签的已有备份（含共享文件名）。
     #[test]
-    fn native_close_recovery_keeps_shared_backups() {
+    fn quit_cancel_after_discard_and_save_keeps_all_tabs() {
         let _prefs = crate::isolate_prefs();
         let ctx = Context::default();
-        let _ = std::fs::remove_dir_all(nbs_io::prefs::Preferences::backup_dir());
-        let blocker = std::env::temp_dir().join(format!("native_blocker_{}", std::process::id()));
-        std::fs::write(&blocker, b"not a directory").unwrap();
-        let dir = std::env::temp_dir();
-        let mut state = state_with(quit_song(
-            Some(dir.join(format!("shared_{}.nbs", std::process::id()))),
-            1,
-            45,
-        ));
-        let home = state.active_tab().unwrap();
-        let backup = nbs_io::prefs::autosave(&state.doc.song, &state.prefs).unwrap();
-        own_backup(&mut state, home, backup.clone());
-        state.push_tab(quit_song(Some(blocker.join("shared.nbs")), 2, 46));
-
-        dispatch(&mut state, Command::BeginQuit(QuitMode::NativeClose), &ctx);
-        dispatch(&mut state, Command::AnswerModal(true), &ctx);
-        assert_eq!(titles(&state), vec!["已保留未保存的歌曲"]);
-        assert!(!state.quit.as_ref().unwrap().clear_backups);
-        assert!(backup.exists(), "共享备份名也不能删");
-        let recovery =
-            nbs_io::prefs::Preferences::backup_dir().join("shared (unsaved on exit).nbs");
-        assert!(recovery.exists());
-        assert_eq!(
-            nbs_core::nbs::load(&recovery).unwrap().get(2, 0),
-            Some(Note::new(0, 46))
-        );
-
-        dispatch(&mut state, Command::AnswerModal(true), &ctx);
+        let path = std::env::temp_dir().join(format!("quit_mixed_{}.nbs", std::process::id()));
+        let mut state = state_with(quit_song(None, 1, 45));
+        let first = state.active_tab().unwrap();
+        let saved = state.push_tab(quit_song(Some(path.clone()), 2, 46));
+        let discarded = state.push_tab(quit_song(None, 3, 47));
+        state.switch_tab(saved);
+        dispatch(&mut state, Command::Exit, &ctx);
         dispatch(&mut state, Command::AnswerModal(false), &ctx);
-        assert!(state.quit_confirmed);
-        assert!(backup.exists(), "有一首要恢复就全部保留");
-        assert!(recovery.exists());
-        let _ = std::fs::remove_file(&blocker);
-        let _ = std::fs::remove_dir_all(nbs_io::prefs::Preferences::backup_dir());
-    }
-
-    /// 原文件名含 Windows 非法字符时，原保存与退出恢复都失败；浮动选区先落回歌曲。
-    #[test]
-    fn native_close_recovery_failure_offers_retry_and_no_keeps_backups() {
-        let _prefs = crate::isolate_prefs();
-        let ctx = Context::default();
-        let _ = std::fs::remove_dir_all(nbs_io::prefs::Preferences::backup_dir());
-        let mut state = state_with(quit_song(
-            Some(PathBuf::from("C:/songs/bad*name.nbs")),
-            3,
-            48,
-        ));
-        state.doc.select_rect(3, 0, 3, 0, false, false, false);
-        assert!(!state.doc.selection.is_empty());
-        assert_eq!(state.doc.song.total_blocks, 0);
-        let only = state.active_tab().unwrap();
-        let backup = nbs_io::prefs::autosave(&state.doc.song, &state.prefs).unwrap();
-        own_backup(&mut state, only, backup.clone());
-
-        dispatch(&mut state, Command::BeginQuit(QuitMode::NativeClose), &ctx);
         dispatch(&mut state, Command::AnswerModal(true), &ctx);
-        assert_eq!(titles(&state), vec!["歌曲尚未保存"]);
-        assert_eq!(state.modals.items[0].buttons, ModalButtons::YesNo);
-        assert!(state.doc.selection.is_empty(), "恢复前先把浮动选区落回歌曲");
-        assert_eq!(state.doc.song.get(3, 0), Some(Note::new(0, 48)));
-        dispatch(&mut state, Command::AnswerModal(false), &ctx);
-        assert!(state.quit_confirmed);
-        assert!(backup.exists(), "重试也选否则保留已有恢复文件");
-        let _ = std::fs::remove_dir_all(nbs_io::prefs::Preferences::backup_dir());
-    }
-
-    /// 原生关闭的恢复失败重试是另存为；存成功后按原版返回 true，退出并删已有备份。
-    #[test]
-    fn native_close_retry_save_as_success_deletes_backup() {
-        let _prefs = crate::isolate_prefs();
-        let ctx = Context::default();
-        let _ = std::fs::remove_dir_all(nbs_io::prefs::Preferences::backup_dir());
-        let out = std::env::temp_dir().join(format!("native_retry_{}.nbs", std::process::id()));
-        let _ = std::fs::remove_file(&out);
-        let mut state = state_with(quit_song(
-            Some(PathBuf::from("C:/songs/bad*name.nbs")),
-            3,
-            48,
-        ));
-        let only = state.active_tab().unwrap();
-        let backup = nbs_io::prefs::autosave(&state.doc.song, &state.prefs).unwrap();
-        own_backup(&mut state, only, backup.clone());
-
-        dispatch(&mut state, Command::BeginQuit(QuitMode::NativeClose), &ctx);
-        dispatch(&mut state, Command::AnswerModal(true), &ctx);
-        dispatch(&mut state, Command::AnswerModal(true), &ctx);
-        assert_eq!(state.window, Some(WindowKind::FileSave));
-        dispatch(&mut state, Command::DialogConfirm(out.clone()), &ctx);
-        assert!(state.quit_confirmed);
-        assert!(!backup.exists());
-        assert_eq!(
-            nbs_core::nbs::load(&out).unwrap().get(3, 0),
-            Some(Note::new(0, 48))
-        );
-        let _ = std::fs::remove_file(&out);
-        let _ = std::fs::remove_dir_all(nbs_io::prefs::Preferences::backup_dir());
+        assert_eq!(state.active_tab(), Some(first));
+        dispatch(&mut state, Command::CancelModal, &ctx);
+        assert_eq!(state.active_tab(), Some(saved));
+        assert_eq!(state.store.len(), 3);
+        assert!(!state.quit_confirmed && state.quit.is_none());
+        assert!(!state.doc.song.dirty && path.exists());
+        state.switch_tab(discarded);
+        assert!(state.doc.song.dirty && state.doc.song.has(3, 0));
+        state.switch_tab(first);
+        assert!(state.doc.song.dirty && state.doc.song.has(1, 0));
+        std::fs::remove_file(path).unwrap();
     }
 
     /// 播放器档 `confirm` 不问；退出清理也不删备份（`!isplayer` 闸门）。

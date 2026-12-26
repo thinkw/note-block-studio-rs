@@ -26,7 +26,6 @@ use std::sync::Arc;
 use eframe::egui;
 use nbs_editor::commands::Command;
 use nbs_editor::fx::window::FxWindowShared;
-use nbs_editor::state::QuitMode;
 use nbs_editor::EditorState;
 
 #[cfg(windows)]
@@ -448,11 +447,11 @@ impl eframe::App for NbsApp {
         // 滚动输入探针（NBS_TPDIAG=1 才有开销）：只记日志，不改任何滚动状态。
         #[cfg(windows)]
         tp_diag::tick(ctx);
-        // 原生窗口关闭先拦住：原版 control_end 不可取消，但逐标签问完仍要保留失败恢复文件。
+        // 窗口关闭和菜单退出共用可取消的逐标签保存流程。
         // eframe 允许用 CancelClose 把退出推迟到这些决定办完；已确认的退出不再拦。
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.state.quit_confirmed {
-            self.state.emit(Command::BeginQuit(QuitMode::NativeClose));
+            self.state.emit(Command::Exit);
         }
         if self.state.prefs.fx_window {
             if self.fx_window.is_none() {
