@@ -10,7 +10,19 @@ cargo build --release -p nbs-app -p nbs-mcp
 
 出来的是 `target/release/nbs-rust.exe`（编辑器）和 `target/release/nbs-mcp.exe`（桥接）。
 桥接是个薄壳：它在 MCP 那一侧讲 stdio，在编辑器那一侧连本机回环端口，自己不存任何工程数据。
-IDE 配置里要填的是**后者的绝对路径**，机器上只留一份，别在多处复制。
+Windows 上让所有 Agent 共用一份独立的运行副本。直接启动 Cargo 的输出文件时，
+即使没有工具调用，常驻的 stdio 进程也可能让下一次构建报“拒绝访问 (os error 5)”。
+在仓库根目录用 PowerShell 执行：
+
+```powershell
+New-Item -ItemType Directory -Force .mcp-bin | Out-Null
+Copy-Item target/release/nbs-mcp.exe .mcp-bin/nbs-mcp.exe -Force
+(Resolve-Path .mcp-bin/nbs-mcp.exe).Path
+```
+
+把最后输出的绝对路径填入各客户端。日常 `cargo build --release` 仍会构建两个程序。
+需要升级运行副本时，先退出使用它的 MCP 服务，再重复复制并重启服务。
+旧配置仍占用构建目录时，可先用 `cargo build --release -p nbs-app` 单独构建编辑器。
 
 ## 2. IDE 里填 MCP 配置
 
@@ -18,7 +30,7 @@ IDE 配置里要填的是**后者的绝对路径**，机器上只留一份，别
 {
   "mcpServers": {
     "nbs-rs": {
-      "command": "D:/develop/RustProject/nbs-rs-mcp/target/release/nbs-mcp.exe"
+      "command": "D:/develop/RustProject/note-block-studio-rs/.mcp-bin/nbs-mcp.exe"
     }
   }
 }
