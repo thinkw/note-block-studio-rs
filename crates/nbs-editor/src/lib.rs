@@ -1368,6 +1368,21 @@ mod gui_window_tests {
         let vp = &state.viewport;
         let anchored = vp.view_layer() + 5.0 / vp.cell() as f64;
         assert!((anchored - 5.0 / (before * 32.0) as f64).abs() < 1e-4);
+
+        for _ in 0..30 {
+            frame_out(&mut state, &ctx, base_input());
+        }
+        state.set_horizontal(&ctx, 0.5, true, 0.0);
+        click(&mut state, 1287.0);
+        assert!(state.zoom.input.is_some());
+        click(&mut state, 1287.0);
+        assert!(state.zoom.input.is_none());
+        assert_eq!(state.prefs.window_scale, None);
+        for _ in 0..15 {
+            frame_out(&mut state, &ctx, base_input());
+        }
+        assert_eq!(state.viewport.scale, 1.0);
+        assert_eq!(state.horizontal_target(), 0.5);
     }
 
     /// 端口自加（用户要求）：状态栏最右侧的「琴键」开关切换 `flags.show_piano`。

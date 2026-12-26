@@ -139,7 +139,7 @@ pub fn show_status_bar(state: &mut EditorState, ui: &mut Ui) {
             .on_hover_text(tr("Time axis · Double-click to restore 100%", "横向压缩 · 双击恢复 100%"));
         // 快速点完「适应曲宽」再双击倍率，egui 可能把第二次点击计为三击。
         if enabled && (ratio.double_clicked() || ratio.triple_clicked()) {
-            state.set_horizontal(ui.ctx(), 1.0, false, state.viewport.size.x * 0.5);
+            state.set_horizontal(ui.ctx(), 1.0, false, state.visible_song_center().x);
         }
         let fit = Rect::from_min_size(at + vec2(78.0, 0.0), vec2(70.0, 20.0));
         if ui.put(fit, egui::Button::new(tr("Fit width", "适应曲宽"))).clicked() && enabled {
@@ -287,7 +287,15 @@ fn zoom_controls(state: &mut EditorState, ui: &mut Ui, at: egui::Pos2) {
         let id = ui.scope_id().with("canvas_percent");
         let response = ui.put(rect, egui::TextEdit::singleline(&mut input).id(id)
             .align(Align2::CENTER_CENTER).char_limit(10));
-        if !enabled || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // 第一次点击已把按钮换成输入框，第二次点击可能仍由上一帧的按钮接收。
+        let reset = enabled && ui.rect_contains_pointer(rect) && ui.input(|i| {
+            i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                || i.pointer.button_triple_clicked(egui::PointerButton::Primary)
+        });
+        if reset {
+            response.surrender_focus();
+            state.reset_window_scale(&ctx);
+        } else if !enabled || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             response.surrender_focus();
         } else if response.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             if let Ok(value) = input.trim().trim_end_matches('%').trim().parse::<f32>() {
@@ -300,7 +308,10 @@ fn zoom_controls(state: &mut EditorState, ui: &mut Ui, at: egui::Pos2) {
     } else {
         let label = if pct < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") };
         let r = ui.put(rect, egui::Button::new(label))
-            .on_hover_text(tr("Enter zoom (1–400%)", "输入缩放倍率（1%～400%）"));
+            .on_hover_text(tr(
+                "Click to enter zoom (1–400%) · Double-click to reset to 100% (Ctrl+0)",
+                "单击输入倍率（1%～400%）· 双击恢复 100%（Ctrl+0）",
+            ));
         if enabled && r.clicked() {
             state.zoom.input = Some(String::new());
             ctx.memory_mut(|m| m.request_focus(ui.scope_id().with("canvas_percent")));

@@ -167,15 +167,6 @@ impl EditorState {
                 base = self.viewport.scale;
             }
         }
-        self.set_canvas_zoom(ctx, base * RATIO.powf(steps.clamp(-100.0, 100.0)), direct);
-    }
-
-    pub(crate) fn set_canvas_zoom(&mut self, ctx: &Context, scale: f32, direct: bool) {
-        if !scale.is_finite() {
-            return;
-        }
-        let native = ctx.native_pixels_per_point().unwrap_or(1.0);
-        let to = scale.clamp(MIN, MAX);
         let vp = &self.viewport;
         let offset = ctx
             .pointer_hover_pos()
@@ -186,7 +177,50 @@ impl EditorState {
             })
             // 标尺与网格共享时间轴。保留鼠标所在刻，将标尺上的纵坐标投影到网格顶边。
             .map(|d| egui::vec2(d.x, d.y.max(0.0)))
-            .unwrap_or(vp.size * 0.5);
+            .unwrap_or_else(|| self.visible_song_center());
+        let scale = base * RATIO.powf(steps.clamp(-100.0, 100.0));
+        self.zoom_at(ctx, scale, direct, offset);
+    }
+
+    // 与适应整曲使用同一范围。每轴只取可见部分，完全没有交集时沿用视口中心。
+    pub(crate) fn visible_song_center(&self) -> Vec2 {
+        fn center(start: f32, end: f32, size: f32) -> f32 {
+            let left = start.max(0.0);
+            let right = end.min(size);
+            if right > left {
+                (left + right) * 0.5
+            } else {
+                size * 0.5
+            }
+        }
+
+        let vp = &self.viewport;
+        let (cols, rows) = self.song_extent();
+        egui::vec2(
+            center(
+                vp.tick_x(0) - vp.origin.x,
+                vp.tick_x(cols.into()) - vp.origin.x,
+                vp.size.x,
+            ),
+            center(
+                vp.layer_y(0) - vp.origin.y,
+                vp.layer_y(rows.into()) - vp.origin.y,
+                vp.size.y,
+            ),
+        )
+    }
+
+    pub(crate) fn set_canvas_zoom(&mut self, ctx: &Context, scale: f32, direct: bool) {
+        self.zoom_at(ctx, scale, direct, self.visible_song_center());
+    }
+
+    fn zoom_at(&mut self, ctx: &Context, scale: f32, direct: bool, offset: Vec2) {
+        if !scale.is_finite() {
+            return;
+        }
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+        let to = scale.clamp(MIN, MAX);
+        let vp = &self.viewport;
         self.prefs.window_scale = Some(to * native);
         if direct {
             self.zoom.motion = None;
@@ -207,12 +241,17 @@ impl EditorState {
         self.prefs.window_scale = None;
     }
 
-    pub(crate) fn fit_song(&mut self, ctx: &Context) {
+    fn song_extent(&self) -> (u32, u32) {
         let song = &self.doc.song;
         let (_, _, _, y) = self.doc.selection.bounds().unwrap_or((0, 0, -1, -1));
         let cols = self.song_columns();
         let rows =
             song.layer_count().max((y + 1).max(0) as u32) + u32::from(self.shows_reference_row());
+        (cols, rows)
+    }
+
+    pub(crate) fn fit_song(&mut self, ctx: &Context) {
+        let (cols, rows) = self.song_extent();
         let size = self.viewport.size;
         let scale = if cols == 0 {
             1.0
@@ -257,6 +296,31 @@ mod tests {
         assert_eq!(st.viewport.horizontal_ratio, 1.0);
         st.zoom_time(&ctx, -1.0, true, 0.0);
         assert!((st.viewport.horizontal_ratio - RATIO.recip()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reset_anchors_to_visible_song_even_at_one_percent() {
+        let _prefs = crate::isolate_prefs();
+        let ctx = Context::default();
+        let mut st = EditorState::for_test();
+        st.doc.song.layers.resize(200, Default::default());
+        st.doc.song.set(999, 199, nbs_core::Note::new(0, 45));
+        st.doc.song.recalculate();
+        st.viewport.size = egui::vec2(800.0, 600.0);
+        st.viewport.origin = egui::pos2(90.0, 48.0);
+        st.viewport.scale = MIN;
+        st.reset_window_scale(&ctx);
+        let offset = st.zoom.motion.as_ref().unwrap().offset;
+        assert!((offset - egui::vec2(160.0, 32.0)).length() < 0.001);
+
+        st.viewport.scale = 1.0;
+        st.viewport.horizontal_ratio = 0.5;
+        assert_eq!(st.visible_song_center(), egui::vec2(400.0, 300.0));
+        st.viewport.set_view_tick(980.5);
+        st.viewport.set_view_layer(190.25);
+        assert_eq!(st.visible_song_center(), egui::vec2(156.0, 156.0));
+        st.viewport.set_view_tick(1001.0);
+        assert_eq!(st.visible_song_center(), egui::vec2(400.0, 156.0));
     }
 
     #[test]
