@@ -2882,28 +2882,7 @@ machine that is already built; change the machine or its speed and these chests 
                 | DialogAction::SaveTranscriptionMidi => {
                     crate::transcription::selected_file(state, action, path);
                 }
-                DialogAction::ImportMidi => {
-                    state.transcription.import_from_preview = false;
-                    // 原版 `open_midi()`：先读盘解析，解析成功才开导入窗口，
-                    // 并把当前 GM 映射表摊到界面四张表上（不落歌，等「导入」）。
-                    match nbs_io::midi::parse_midi_path(&path) {
-                        Ok(midi) => {
-                            let name = path
-                                .file_name()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            load_midi_for_import(state, midi, name);
-                        }
-                        Err(e) => {
-                            state.window = None;
-                            state.set_message(if crate::lang() == 1 {
-                                format!("导入 MIDI 失败: {e}")
-                            } else {
-                                format!("MIDI import failed: {e}")
-                            });
-                        }
-                    }
-                }
+                DialogAction::ImportMidi => import_midi_path(state, &path),
                 DialogAction::ImportSchematic => {
                     import_schematic(state, &path);
                     state.window = None;
@@ -3434,6 +3413,56 @@ pub fn midi_options_base(
     let mut opts = state.midi_options.clone();
     opts.reload_tables(midi, &state.midi_gm);
     opts
+}
+
+fn import_midi_path(state: &mut EditorState, path: &std::path::Path) {
+    state.transcription.import_from_preview = false;
+    // 原版 `open_midi()`：先读盘解析，解析成功才开导入窗口，
+    // 并把当前 GM 映射表摊到界面四张表上（不落歌，等「导入」）。
+    match nbs_io::midi::parse_midi_path(path) {
+        Ok(midi) => {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            load_midi_for_import(state, midi, name);
+        }
+        Err(e) => {
+            state.window = None;
+            state.set_message(if crate::lang() == 1 {
+                format!("导入 MIDI 失败: {e}")
+            } else {
+                format!("MIDI import failed: {e}")
+            });
+        }
+    }
+}
+
+pub(crate) fn handle_file_drops(state: &mut EditorState, ctx: &Context) {
+    let files = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+    state.dropped_paths.extend(files.iter().map(|file| file.path().to_owned()));
+
+    // 每次只打开一个，等前一个文件的导入设置或确认框处理完再继续。
+    if state.dropped_paths.is_empty()
+        || !state.modals.is_empty()
+        || state.pending_dialog.is_some()
+        || state.file_dialog.is_some()
+        || !matches!(state.window, None | Some(WindowKind::Greeting | WindowKind::SongInfo))
+    {
+        return;
+    }
+    let Some(path) = state.dropped_paths.pop_front() else { return };
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+    if ext.eq_ignore_ascii_case("nbs") {
+        dispatch(state, Command::OpenPath(path), ctx);
+    } else if ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi") {
+        import_midi_path(state, &path);
+    } else {
+        state.set_message(tr("Drop an NBS or MIDI file (.nbs, .mid, .midi)", "请拖入 NBS 或 MIDI 文件（.nbs、.mid、.midi）"));
+    }
+    if !state.dropped_paths.is_empty() {
+        ctx.request_repaint();
+    }
 }
 
 pub fn load_midi_for_import(state: &mut EditorState, midi: nbs_io::midi::MidiData, name: String) {

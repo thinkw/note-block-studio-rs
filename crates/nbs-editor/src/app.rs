@@ -172,6 +172,7 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState) {
     // 同一帧里人的输入先落地，AI 拿到的 rev 才包含这一帧的人为改动。
     // `state.control` 是 None 时这里等于一次空判断，不开链路就没有任何开销。
     crate::control::drain(state, ctx);
+    crate::commands::handle_file_drops(state, ctx);
 
     // 特效用的那份时间轴在绘制之前烘好：命令、快捷键、外部控制都已经落完，
     // `song.rev` 这一帧不会再变。

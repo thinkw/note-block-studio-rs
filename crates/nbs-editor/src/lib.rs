@@ -1816,6 +1816,55 @@ mod gui_window_tests {
         d
     }
 
+    #[test]
+    fn drop_files_open_nbs_and_wait_for_each_midi_dialog() {
+        #[derive(Debug)]
+        struct File(PathBuf);
+        impl egui::DroppedFile for File {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|err| err.to_string())
+            }
+        }
+
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        state.theme.apply(&ctx);
+        state.window = Some(WindowKind::Greeting);
+        let dir = scratch("drop");
+        let mut song = nbs_core::Song::new();
+        song.set(4, 0, nbs_core::Note::new(0, 40));
+        let nbs = dir.join("test.NBS");
+        nbs_core::nbs::save(&nbs, &song, nbs_core::nbs::NBS_VERSION).unwrap();
+        let mut input = base_input();
+        input.dropped_files.push(std::sync::Arc::new(File(nbs)));
+        for name in ["first.MID", "second.midi"] {
+            let path = dir.join(name);
+            std::fs::write(
+                &path,
+                b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x0c\0\x90\x3c\x64\x60\x80\x3c\0\0\xff\x2f\0",
+            )
+            .unwrap();
+            input.dropped_files.push(std::sync::Arc::new(File(path)));
+        }
+        frame_out(&mut state, &ctx, input);
+        assert!(state.doc.song.has(4, 0));
+        frame_out(&mut state, &ctx, base_input());
+        frame_out(&mut state, &ctx, base_input());
+        assert_eq!(state.window, Some(WindowKind::MidiImport));
+        assert_eq!(state.midi_file, "first.MID");
+        dispatch(&mut state, commands::Command::MidiImportCancel, &ctx);
+        frame_out(&mut state, &ctx, base_input());
+        assert_eq!(state.midi_file, "second.midi");
+        assert!(state.dropped_paths.is_empty());
+        assert!(state.doc.song.has(4, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn collect(dir: &Path, base: &Path, out: &mut Vec<(String, String)>) {
         for e in std::fs::read_dir(dir).expect("目录可读") {
             let p = e.expect("目录项").path();

@@ -1353,6 +1353,7 @@ pub struct EditorState {
     /// 打开时播种成歌曲的 `save_version`，点确定才写回歌曲。不落盘。
     pub save_options_version: u8,
     pub pending: Vec<Command>,
+    pub(crate) dropped_paths: std::collections::VecDeque<PathBuf>,
     pub file_dialog: Option<FileDialog>,
     /// 宿主装进来的原生选择器（Windows 上是 `IFileOpenDialog` / `IFileSaveDialog`）。
     pub picker: Option<std::sync::Arc<dyn FilePicker>>,
@@ -1829,6 +1830,7 @@ impl EditorState {
             // 端口需要一个 Default，取程序自身的版本；从菜单进来必然被覆盖，看不到。
             save_options_version: nbs_core::nbs::NBS_VERSION,
             pending: Vec::new(),
+            dropped_paths: Default::default(),
             file_dialog: None,
             picker: None,
             control: None,
