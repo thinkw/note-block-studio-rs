@@ -418,7 +418,7 @@ fn ruler_tick(vp: &Viewport, x: f32) -> f64 {
 
 /// 播放头所在的原始横坐标（逻辑像素，可能带小数）：`starta + (marker_pos - starta) * 32`
 /// 那条式子的端口写法。命中判定（`handle_timeline_input`）要的是这个连续值，
-/// 画贴图不能用它 —— 见 [`marker_screen_x`]。
+/// 绘制时需先对齐物理像素 —— 见 [`marker_screen_x`]。
 fn marker_x(state: &EditorState) -> f32 {
     let vp = &state.viewport;
     let m = state.marker().max(0.0);
@@ -430,21 +430,34 @@ fn snap_px(v: f32, ppi: f32) -> f32 {
     (v * ppi).round() / ppi
 }
 
-/// 传给 `draw_sprite` 的横坐标：吸附到整物理像素后的 [`marker_x`]。
-///
-/// 原版是 `floor(current_song.marker_pos * 32 - current_song.starta * 32)`
-/// （`control_draw.gml:1170`）—— 落到整数画布像素，上屏时才整体缩放，所以指针在任何
-/// 缩放档下都只有贴图那两根实列宽。端口按物理坐标直接画，且播放中 `marker` 是连续
-/// tick 数，落点带小数；`spr_marker` 的第 1 帧是 16×15、只有 x=7/x=8 两列不透明的位图
-/// （原点 x=8，正好骑在落点两侧各 1 像素），而这条带用的是 LINEAR 采样，于是那两根
-/// 实列会被摊成 3~4 列渐变（实测 f≈0.35 时三列 alpha 约 38/255/217）—— 用户看到的
-/// 「指针后面跟着一条浅蓝色的线」就是被摊开的那半。吸附后每帧最多跳 1 物理像素、
-/// 位置误差 ≤0.5 像素；原版是取整（截断），这里是四舍五入，方向一致、比它更准。
-///
-/// 时间轴带内和网格内两个绘制点必须调用同一个函数拿同一个值：箭头帽和竖线本来共用
-/// 一个 `mx`，一边吸一边不吸就会错开 1 像素。
+/// 两段竖线共用吸附到物理像素的定位基准。
 fn marker_screen_x(state: &EditorState, ppi: f32) -> f32 {
     snap_px(marker_x(state), ppi)
+}
+
+// 原贴图中间两列在非整数 DPI 下会被线性采样出浅边。
+// 宽度取最接近 2 个逻辑像素的整像素值，奇数宽度时向右多占一列。
+fn marker_body_rect(mx: f32, top: f32, bottom: f32, ppi: f32) -> Rect {
+    let width = (2.0 * RULER_SCALE * ppi).round().max(1.0);
+    let left = (mx * ppi).round() - (width * 0.5).floor();
+    Rect::from_min_max(pos2(left / ppi, top), pos2((left + width) / ppi, bottom))
+}
+
+// 奇数像素宽的竖线中心落在半像素上，箭头必须按实际矩形居中。
+fn marker_triangle(body: Rect) -> [Pos2; 3] {
+    let x = body.center().x;
+    let y = body.top();
+    [
+        pos2(x - 8.0 * RULER_SCALE, y),
+        pos2(x + 8.0 * RULER_SCALE, y),
+        pos2(x, y + 15.0 * RULER_SCALE),
+    ]
+}
+
+fn draw_marker_body(p: &Painter, rect: Rect, color: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.add_colored_rect(rect, color);
+    p.add(mesh);
 }
 
 /// 原版 `control_draw.gml:1122-1127`：区间两端每帧夹进 `[0, enda + totalcols]`，
@@ -1474,32 +1487,17 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
         }
     }
 
-    // 播放头：原版在时间轴顶端画 spr_marker 的箭头帧，细身帧一路拉满整个网格
-    // （贴图原点在线上，见 `IconBank::marker`）。网格那半截见 draw_grid。
-    let mx = marker_screen_x(state, ui.ctx().pixels_per_point());
-    if let Some(bank) = state.icons.bank() {
-        if mx >= rect.min.x - 8.0 * u && mx <= rect.max.x + 8.0 * u {
-            let tint = if th.kind == ThemeKind::Fluent {
-                th.accent(3)
-            } else {
-                Color32::WHITE
-            };
-            let at = pos2(mx, rect.min.y + 2.0 * u);
-            bank.marker(
-                &p,
-                at,
-                marker_frame(th, state.flags.blackout),
-                Vec2::new(16.0 * u, 15.0 * u),
-                tint,
-            );
-            bank.marker(
-                &p,
-                at,
-                marker_frame(th, state.flags.blackout) + 1,
-                Vec2::new(16.0 * u, rect.max.y - at.y),
-                tint,
-            );
-        }
+    let ppi = ui.ctx().pixels_per_point();
+    let mx = marker_screen_x(state, ppi);
+    if mx >= rect.min.x - 8.0 * u && mx <= rect.max.x + 8.0 * u {
+        let body = marker_body_rect(mx, rect.min.y + 2.0 * u, rect.max.y, ppi);
+        let color = marker_color(th, state.flags.blackout);
+        draw_marker_body(&p, body, color);
+        p.add(Shape::convex_polygon(
+            marker_triangle(body).to_vec(),
+            color,
+            Stroke::NONE,
+        ));
     }
 }
 
@@ -1796,27 +1794,10 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
         }
     }
 
-    // 播放头：原版 spr_marker 第 0 帧是箭头、第 1 帧是纵向拉满的细身（箭头画在时间轴那一格，
-    // 见 draw_timeline），贴图原点在线上（`IconBank::marker`）。
-    if let Some(bank) = state.icons.bank() {
-        let mx = marker_screen_x(state, ui.ctx().pixels_per_point());
-        if mx >= rect.min.x && mx <= rect.max.x {
-            let tint = if th.kind == ThemeKind::Fluent {
-                th.accent(3)
-            } else {
-                Color32::WHITE
-            };
-            bank.marker(
-                &p,
-                pos2(mx, rect.min.y),
-                marker_frame(th, blackout) + 1,
-                // 竖线宽度恒定（#90）：这帧是 16px 宽的贴图，里面只有 x=7、x=8 两根
-                // 实列（原点 8，落点两侧各占 1 像素），按 `cell` 缩放时缩到 10% 就成了
-                // 0.2px，指针整个看不见。
-                Vec2::new(16.0 * RULER_SCALE, rect.height()),
-                tint,
-            );
-        }
+    let mx = marker_screen_x(state, ui.ctx().pixels_per_point());
+    if mx >= rect.min.x && mx <= rect.max.x {
+        let body = marker_body_rect(mx, rect.min.y, rect.max.y, ui.ctx().pixels_per_point());
+        draw_marker_body(&p, body, marker_color(th, blackout));
     }
 
     // 删除效果：原版 `obj_removeeff`（单独的 GML 对象，画在主界面之上）。
@@ -1847,14 +1828,13 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
     }
 }
 
-/// 原版 `0 + 6 * (theme = 2 || (blackout && theme != 3)) + 8 * (theme = 3)`。
-fn marker_frame(th: &Theme, blackout: bool) -> usize {
+fn marker_color(th: &Theme, blackout: bool) -> Color32 {
     if th.kind == ThemeKind::Fluent {
-        8
+        th.accent(3)
     } else if th.kind == ThemeKind::Dark || blackout {
-        6
+        Color32::from_rgb(238, 28, 36)
     } else {
-        0
+        Color32::BLACK
     }
 }
 
@@ -3679,7 +3659,7 @@ mod tests {
 
     /// 偏离原版（用户要求 #90）：时间轴带和播放指针都不随界面缩放。
     /// 带高恒为 `TIMELINE_HEIGHT`（100% 档），网格顶因此也不动；
-    /// 指针竖线的贴图宽度按 `RULER_SCALE` 展开，缩到 10% 仍然是整 2px，不会消失。
+    /// 指针竖线宽度由 `RULER_SCALE` 决定，缩到 10% 仍然是整 2px，不会消失。
     #[test]
     fn the_timeline_band_does_not_scale_with_the_window() {
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
@@ -3692,21 +3672,14 @@ mod tests {
         assert!((t1.height() - t2.height()).abs() < 0.01, "带高不随缩放");
         assert_eq!(g1.min.y, g2.min.y, "网格顶不随缩放");
 
-        // `IconBank::marker` 把 16px 宽的帧拉成 `size.x`；贴图里不透明的是 x=7、x=8
-        // 两根实列（钉在 `the_marker_body_is_exactly_two_solid_columns`），所以屏幕上的
-        // 线宽 = size.x ÷ 16 × 2。宽度钉死后恒 2px，不会随界面缩放变细。
-        let line_w = (16.0 * RULER_SCALE) / 16.0 * 2.0;
+        let line_w = marker_body_rect(32.0, 0.0, 100.0, 1.0).width();
         assert!((line_w - 2.0).abs() < 1e-6, "指针竖线恒 2px，实际 {line_w}");
         // 图层栏那边取的是同一个带高，两边算出的行数才对得上。
         assert!((timeline_band() - TIMELINE_HEIGHT).abs() < 0.01);
     }
 
-    /// 用户实测「播放时指针后面跟着一条浅蓝色的线」的回归闸：贴图落点必须落在整物理
-    /// 像素上。带内用的是 LINEAR 采样，落点一带小数，`spr_marker` 那两根实列就会被摊成
-    /// 3~4 根渐变的半透明列（实测 f≈0.35 时三列 alpha ≈ 38/255/217），看着就像多出一条影。
-    /// 原版是 `floor` 到整数画布像素，这里是四舍五入到物理像素格，误差上限 0.5 物理像素。
     #[test]
-    fn the_marker_blit_lands_on_a_whole_physical_pixel() {
+    fn marker_edges_snap_to_pixels_and_triangle_stays_centered() {
         let mut st = ruler_state();
         for (marker, ppi) in [
             (0.35, 1.0_f32),
@@ -3717,6 +3690,16 @@ mod tests {
         ] {
             st.set_marker(marker);
             let got = marker_screen_x(&st, ppi);
+            let body = marker_body_rect(got, 0.0, 100.0, ppi);
+            let [left, right, tip] = marker_triangle(body);
+            let grid = marker_body_rect(got, 100.0, 500.0, ppi);
+            assert_eq!(tip.x, grid.center().x);
+            assert!(((left.x + right.x) * 0.5 - tip.x).abs() < 1e-3);
+            for x in [body.left(), body.right()] {
+                assert!((x * ppi - (x * ppi).round()).abs() < 1e-3);
+            }
+            assert!((body.width() * ppi - (2.0 * ppi).round()).abs() < 1e-3);
+            assert!((body.center().x - got).abs() * ppi <= 0.501);
             assert!(
                 (got * ppi).fract().abs() < 1e-3,
                 "{marker} tick / ppi {ppi}：吸附后 {got}（×ppi = {}）不在物理像素格上",
