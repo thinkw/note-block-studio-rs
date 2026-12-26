@@ -145,6 +145,9 @@ pub fn show_grid(state: &mut EditorState, ui: &mut Ui, area: Rect) {
         ui.ctx().request_repaint();
     }
     handle_scrollbar_input(state, &input, hbar_rect, vbar_rect);
+    if state.interaction.wheel_pan.iter().any(Option::is_some) {
+        ui.ctx().request_repaint();
+    }
 
     draw_timeline(state, ui, timeline_rect);
     draw_grid(state, ui, grid_rect);
@@ -1114,21 +1117,132 @@ const NOTCH_PX: f32 = 40.0;
 /// 远得多，不会被这条误伤。
 const NOTCH_TOLERANCE: f32 = 0.011;
 
-/// 滚轮 / 触控板平移视口，三件事都在这一个函数里（#93.2 / #93.3 / #93.4）：
-/// - **两轴各走各的条**：横向双指滑只动横向条，斜着滑两条一起动。原版
-///   `control_draw.gml:1212-1224` 的触控板段就是两个并列的 `if`，`dx` 归 `starta`、
-///   `dy` 归 `startb`。此前这里把 `x + y` 合成一个标量，横滑会顺带把纵向也推走。
-/// - **方向取负**：winit/egui 的正值是「内容往下走、看到更早的内容」
-///   （`winit/src/event.rs:957` 的 `LineDelta` 文档），而原版是
-///   `sb_val += (mouse_wheel_down - mouse_wheel_up) * wheel_speed`
-///   （向下滚 = 值增大，`draw_scrollbar.gml:24`），触控板段同样是 `start -= delta / 32`。
-///   原来直接把 delta 加到 `start` 上，竖向就是反的。
-/// - **夹到原版的 `enda` / `endb`**。若当前值已经越界（别的通路先推过去的），
-///   只许往回收、不许再往外推，免得一个滚轮格把视口猛拽回去。上限是整数格，
-///   所以顶到边界时亚格一起归零，反向不会先吐一段超程。
-/// - **步长看「这一笔是几格」，不看设备型号**：整格走档位（滚轮语义），碎格按像素 1:1
-///   （触控板语义）。之前用 `smooth_scroll_delta` 非零来判触控板是错的 —— 那层漏桶对鼠标
-///   滚轮同样生效，于是 `mousewheel_scroll_speed` 对真实鼠标从未生效过。
+/// Windows 的普通滚轮通常只有 Line 单位，没有来源标签。未知碎格沿用即时路径。
+pub(crate) fn mouse_wheel_input(input: &egui::InputState) -> bool {
+    use egui::{Event, MouseWheelSource, MouseWheelUnit};
+    let mut wheel = false;
+    for event in &input.events {
+        let Event::MouseWheel {
+            source,
+            unit,
+            delta,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        match source {
+            MouseWheelSource::Wheel => wheel = true,
+            MouseWheelSource::Unknown
+                if *unit == MouseWheelUnit::Line
+                    && [delta.x, delta.y].iter().all(|v| {
+                        *v == 0.0 || (v.round() != 0.0 && (v - v.round()).abs() < NOTCH_TOLERANCE)
+                    }) =>
+            {
+                wheel = true;
+            }
+            _ => return false,
+        }
+    }
+    wheel
+}
+
+const PAN_SECONDS: f64 = 0.12;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WheelPan {
+    start: f64,
+    from: f64,
+    target: f64,
+    last: f64,
+    pitch: f32,
+}
+
+impl WheelPan {
+    fn queue(slot: &mut Option<Self>, now: f64, cur: f64, step: f64, pitch: f32, limit: f64) {
+        if step == 0.0 {
+            return;
+        }
+        // 同向累加尚未走完的行程，反向从眼前位置起步。抵达边界后不延长动画。
+        let base = slot
+            .filter(|m| (m.target - cur) * step > 0.0)
+            .map_or(cur, |m| m.target);
+        let target = (base + step).clamp(0.0, limit);
+        if target == cur {
+            *slot = None;
+        } else if target != base {
+            *slot = Some(Self {
+                start: now,
+                from: cur,
+                target,
+                last: cur,
+                pitch,
+            });
+        }
+    }
+}
+
+fn sample_wheel_pan(state: &mut EditorState, now: f64) {
+    let limits = [timeline_tail(state), state.doc.song.endb];
+    let vp = &mut state.viewport;
+    for (axis, slot) in state.interaction.wheel_pan.iter_mut().enumerate() {
+        let Some(mut m) = slot.take() else { continue };
+        let (cur, pitch) = if axis == 0 {
+            (vp.view_tick(), vp.cell_width())
+        } else {
+            (vp.view_layer(), vp.cell())
+        };
+        if pitch != m.pitch {
+            // 刚松开 Ctrl 时缩放可能还在收尾，按新的格距保留剩余屏幕行程。
+            let ratio = m.pitch as f64 / pitch as f64;
+            m.from = cur + (m.from - m.last) * ratio;
+            m.target = (cur + (m.target - m.last) * ratio).max(0.0);
+            m.pitch = pitch;
+        } else if cur != m.last {
+            // 手动定位或播放跟随已接管该轴。
+            continue;
+        }
+        let t = ((now - m.start) / PAN_SECONDS).clamp(0.0, 1.0);
+        let end = m.target.min((limits[axis] as f64).max(cur));
+        let pos = end + (m.from - end) * (1.0 - t).powi(3);
+        m.last = if axis == 0 {
+            vp.set_view_tick(pos);
+            vp.view_tick()
+        } else {
+            vp.set_view_layer(pos);
+            vp.view_layer()
+        };
+        if t < 1.0 && m.last != end {
+            *slot = Some(m);
+        }
+    }
+}
+
+pub(crate) fn advance_wheel_pan(state: &mut EditorState, ctx: &egui::Context) {
+    if state.interaction.wheel_pan.iter().all(Option::is_none) {
+        return;
+    }
+    let interrupt = ctx.input(|i| {
+        let wheel = mouse_wheel_input(i);
+        !i.focused
+            || i.pointer.any_pressed()
+            || i.events.iter().any(|e| {
+                matches!(e, egui::Event::MouseWheel { modifiers, .. }
+                if modifiers.ctrl || modifiers.command || !wheel)
+            })
+    });
+    if interrupt
+        || state.player
+        || canvas_blocked(state)
+        || !state.modals.is_empty()
+        || state.interaction.mode != DragMode::None
+    {
+        state.interaction.wheel_pan = [None; 2];
+        return;
+    }
+    sample_wheel_pan(state, ctx.input(|i| i.time));
+}
+
 fn scroll_bars(state: &mut EditorState, input: &InputSnapshot, cell: f32, axis: BarAxis) {
     let src = input.scroll;
     let speed = state.prefs.mousewheel_scroll_speed.clamp(1, 10) as f32;
@@ -1138,6 +1252,14 @@ fn scroll_bars(state: &mut EditorState, input: &InputSnapshot, cell: f32, axis: 
     let step = |d: f32, pitch: f32| -> f32 {
         let notches = d.abs() / NOTCH_PX;
         let whole = notches.round();
+        if input.mouse_wheel {
+            let ticks = if whole >= 1.0 && (notches - whole).abs() < NOTCH_TOLERANCE {
+                whole
+            } else {
+                notches
+            };
+            return -d.signum() * ticks * speed * crate::viewport::BASE_CELL / pitch;
+        }
         if whole >= 1.0 && (notches - whole).abs() < NOTCH_TOLERANCE {
             // 一帧到几格就走几格：按符号取一并会把快速滚动的近三成行程丢掉
             //（本机 388 帧滚轮里 51 帧 >1 格，占格数 29.6%）。
@@ -1162,6 +1284,13 @@ fn scroll_bars(state: &mut EditorState, input: &InputSnapshot, cell: f32, axis: 
         (timeline_tail(state) as f64).max(cur.0),
         (state.doc.song.endb as f64).max(cur.1),
     );
+    if input.mouse_wheel && state.interaction.mode == DragMode::None {
+        let [x, y] = &mut state.interaction.wheel_pan;
+        WheelPan::queue(x, input.time, cur.0, hx as f64, width, hi.0);
+        WheelPan::queue(y, input.time, cur.1, vy as f64, cell, hi.1);
+        return;
+    }
+    state.interaction.wheel_pan = [None; 2];
     state.viewport.set_view_tick((cur.0 + hx as f64).clamp(0.0, hi.0));
     state.viewport.set_view_layer((cur.1 + vy as f64).clamp(0.0, hi.1));
 }
@@ -2452,11 +2581,10 @@ mod tests {
     }
 
     /// 一帧鼠标滚轮：**入参是格数**，翻成 egui 真流的像素量（一格 = `NOTCH_PX` = 40）。
-    /// 旧写法直接把 1.0 当一帧的 raw 传进来，和 Windows 实际给的 40 像素不符，
-    /// 于是整格/碎格这条分叉在测试里从没走对过（真机上鼠标会被判成触控板）。
     fn wheel(x: f32, y: f32) -> InputSnapshot {
         InputSnapshot {
             scroll: Vec2::new(x, y) * NOTCH_PX,
+            mouse_wheel: true,
             ..Default::default()
         }
     }
@@ -2466,6 +2594,7 @@ mod tests {
     fn wheel_shift(y: f32) -> InputSnapshot {
         InputSnapshot {
             scroll: Vec2::new(y * NOTCH_PX, 0.0),
+            mouse_wheel: true,
             shift: true,
             ..Default::default()
         }
@@ -2566,16 +2695,16 @@ mod tests {
         assert_eq!(st.viewport.start_layer, 0, "改音符的那一轮尾巴也不平移");
     }
 
-    /// 「松手即停」的回归闸：一轮滚动的最后一个事件帧之后，画面必须纹丝不动。
+    /// 触控板「松手即停」的回归闸：一轮滚动的最后一个事件帧之后，画面必须纹丝不动。
     /// 漏桶里还剩多少都不读。这条替代原来那对「鼠标不继承触控板尾巴」的断言 ——
     /// 它的旧前提（`smooth_scroll_delta` 非零 = 触控板）在 egui 0.31 根本不成立。
     #[test]
-    fn the_viewport_never_moves_after_the_last_wheel_event() {
+    fn trackpad_never_moves_after_the_last_event() {
         let _prefs = crate::isolate_prefs();
         let grid = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 128.0));
         let at = pos2(100.0, 64.0);
         let bursts = [
-            vec![wheel(0.0, -1.0)],
+            vec![pad(0.0, -40.0)],
             vec![pad(0.0, -26.0), pad(0.0, -7.0)],
         ];
         for (case, mut burst) in bursts.into_iter().enumerate() {
@@ -2615,6 +2744,64 @@ mod tests {
         st
     }
 
+    #[test]
+    fn wheel_travel_is_screen_relative_on_both_axes_at_every_scale() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = scroll_state();
+        st.doc.song.enda = 10_000;
+        st.doc.song.endb = 10_000;
+        st.prefs.mousewheel_scroll_speed = 3;
+        for scale in [0.01, 0.1, 0.25, 1.0, 2.0, 4.0] {
+            for ratio in [0.01, 0.1, 0.5, 1.0] {
+                st.viewport.scale = scale;
+                st.viewport.horizontal_ratio = ratio;
+                st.viewport.set_view_tick(0.0);
+                st.viewport.set_view_layer(0.0);
+                let cell = st.viewport.cell();
+                scroll_bars(&mut st, &wheel(0.0, -1.0), cell, BarAxis::Vertical);
+                scroll_bars(&mut st, &wheel_shift(-1.0), cell, BarAxis::Both);
+                for frame in 1..=8 {
+                    let t = frame as f64 / 8.0;
+                    sample_wheel_pan(&mut st, PAN_SECONDS * t);
+                    let expected = 96.0 * (1.0 - (1.0 - t).powi(3));
+                    let vp = &st.viewport;
+                    assert!((vp.view_tick() * vp.cell_width() as f64 - expected).abs() < 0.001);
+                    assert!((vp.view_layer() * cell as f64 - expected).abs() < 0.001);
+                }
+                assert!(st.interaction.wheel_pan.iter().all(Option::is_none));
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_accumulates_reverses_and_clamps_without_backlog() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = scroll_state();
+        let roll = |st: &mut EditorState, t, d| {
+            sample_wheel_pan(st, t);
+            let mut input = wheel(0.0, d);
+            input.time = t;
+            scroll_bars(st, &input, 32.0, BarAxis::Both);
+        };
+        roll(&mut st, 0.0, -1.0);
+        roll(&mut st, 0.03, -2.0);
+        sample_wheel_pan(&mut st, 0.16);
+        assert_eq!(st.viewport.view_layer(), 3.0);
+        roll(&mut st, 0.2, -100.0);
+        roll(&mut st, 0.22, -100.0);
+        sample_wheel_pan(&mut st, 0.33);
+        assert_eq!(st.viewport.view_layer(), 40.0);
+        roll(&mut st, 0.34, -1.0);
+        assert!(st.interaction.wheel_pan[1].is_none());
+        roll(&mut st, 0.35, 5.0);
+        roll(&mut st, 0.38, -1.0);
+        let cur = st.viewport.view_layer();
+        sample_wheel_pan(&mut st, 0.39);
+        assert!(st.viewport.view_layer() > cur);
+        sample_wheel_pan(&mut st, 0.51);
+        assert!((st.viewport.view_layer() - cur - 1.0).abs() < 1e-6);
+    }
+
     /// 原版 `draw_scrollbar.gml:24` 的
     /// `sb_val += (mouse_wheel_down - mouse_wheel_up) * wheel_speed`：一格走 `wheel_speed` 个槽，
     /// 向下滚 = 看更晚的内容。egui 的正值方向相反（`winit/src/event.rs:957`），
@@ -2626,15 +2813,18 @@ mod tests {
 
         st.viewport.start_layer = 20;
         scroll_bars(&mut st, &wheel(0.0, -1.0), 32.0, BarAxis::Both);
+        sample_wheel_pan(&mut st, PAN_SECONDS);
         assert_eq!(st.viewport.start_layer, 21, "滚轮向下 = 多看到一层");
         assert_eq!(st.viewport.start_tick, 0, "纵向那一格不许带动横向条");
 
         st.viewport.start_tick = 20;
         scroll_bars(&mut st, &wheel(1.0, 0.0), 32.0, BarAxis::Both);
+        sample_wheel_pan(&mut st, PAN_SECONDS);
         assert_eq!(st.viewport.start_tick, 19, "横向滚轮一格走一刻（原版槽位）");
 
         st.viewport.start_tick = 20;
         scroll_bars(&mut st, &wheel_shift(-1.0), 32.0, BarAxis::Both);
+        sample_wheel_pan(&mut st, PAN_SECONDS);
         assert_eq!(
             st.viewport.start_tick, 21,
             "Shift 把纵向那格交给横向条（端口约定）"
@@ -2643,12 +2833,14 @@ mod tests {
         st.prefs.mousewheel_scroll_speed = 7;
         st.viewport.start_layer = 20;
         scroll_bars(&mut st, &wheel(0.0, -1.0), 32.0, BarAxis::Both);
+        sample_wheel_pan(&mut st, PAN_SECONDS);
         assert_eq!(st.viewport.start_layer, 27, "步长要按设置放大");
 
         // 配置里的脏值按原版 median(1, …, 10) 夹住，回退方向也不能退到负列。
         st.prefs.mousewheel_scroll_speed = 40;
         st.viewport.start_layer = 3;
         scroll_bars(&mut st, &wheel(0.0, 1.0), 32.0, BarAxis::Both);
+        sample_wheel_pan(&mut st, PAN_SECONDS);
         assert_eq!(st.viewport.start_layer, 0, "越界夹到 0，脏值夹到上限 10");
     }
 
@@ -2729,7 +2921,7 @@ mod tests {
     }
 
     /// 一次事件里滚好几格（Windows 快速滚动真会给到 2–3 格）：每格都要走到，而且
-    /// `mousewheel_scroll_speed` 只乘「整格」那部分；非整格的一律按 1:1 像素换算。
+    /// 鼠标滚轮累计多格，触控板碎格仍按 1:1 像素换算。
     #[test]
     fn a_multi_notch_wheel_event_walks_every_notch() {
         let _prefs = crate::isolate_prefs();
@@ -2737,6 +2929,7 @@ mod tests {
 
         st.viewport.set_view_layer(0.0);
         scroll_bars(&mut st, &wheel(0.0, -3.0), 32.0, BarAxis::Both);
+        sample_wheel_pan(&mut st, PAN_SECONDS);
         assert_eq!(
             (st.viewport.start_layer, st.viewport.sub_layer),
             (3, 0.0),
@@ -2746,11 +2939,12 @@ mod tests {
         st.prefs.mousewheel_scroll_speed = 7;
         st.viewport.set_view_layer(0.0);
         scroll_bars(&mut st, &wheel(0.0, -3.0), 32.0, BarAxis::Both);
+        sample_wheel_pan(&mut st, PAN_SECONDS);
         assert_eq!(st.viewport.start_layer, 21, "三格 × 设置 7 = 21 格");
 
         // 1.5 格（60 像素）不算整格：走像素换算，速度档不参与，零头落在亚格上。
         st.viewport.set_view_layer(0.0);
-        scroll_bars(&mut st, &wheel(0.0, -1.5), 32.0, BarAxis::Both);
+        scroll_bars(&mut st, &pad(0.0, -60.0), 32.0, BarAxis::Both);
         assert_eq!(
             (st.viewport.start_layer, st.viewport.sub_layer),
             (1, 0.875),
@@ -2856,6 +3050,7 @@ mod tests {
             let before = st.pending.len();
             handle_grid_input(st, &input, grid);
             handle_scrollbar_input(st, &input, hbar, vbar);
+            sample_wheel_pan(st, PAN_SECONDS);
             (
                 st.viewport.start_tick,
                 st.viewport.start_layer,
@@ -2970,6 +3165,7 @@ mod tests {
             let before = st.pending.len();
             handle_grid_input(&mut st, &input, grid);
             let emitted = st.pending.len() - before;
+            sample_wheel_pan(&mut st, PAN_SECONDS);
             st.flush(&egui::Context::default());
             (
                 st.doc.song.get(3, 2).unwrap(),

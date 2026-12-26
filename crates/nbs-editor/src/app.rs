@@ -158,6 +158,8 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState) {
     state.icons.ensure(ctx);
     // 独立播放时钟（不绑 UI 帧率）+ 快捷键 + 偏好定时持久化
     state.tick_transport(ctx);
+    // 绘制图层栏、时间标尺和网格之前只推进一次，三处使用同一个视口。
+    crate::grid::advance_wheel_pan(state, ctx);
     state.maybe_save_prefs();
     // 原版 create 事件发起 HTTP 请求，Draw 事件里轮询结果更新欢迎窗的状态行。
     state.poll_update_check();

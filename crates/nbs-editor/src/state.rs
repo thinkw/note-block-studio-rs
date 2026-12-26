@@ -2050,6 +2050,7 @@ impl EditorState {
         self.flags.fade = false;
         self.prefs.metronome = false;
         self.prefs.mono = false;
+        self.interaction.wheel_pan = [None; 2];
         self.interaction.mode = crate::interaction::DragMode::None; // timeline_pressa = -1
         self.layer_stroke = None;
         self.layer_drag = None; // dragvolb = 0

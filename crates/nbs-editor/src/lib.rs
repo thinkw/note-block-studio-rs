@@ -1210,6 +1210,45 @@ mod gui_window_tests {
     }
 
     #[test]
+    fn mouse_wheel_animates_but_trackpad_interrupts_and_stops_immediately() {
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit};
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = EditorState::for_test();
+        st.theme.apply(&ctx);
+        st.window = None;
+        st.prefs.mousewheel = 0;
+        st.prefs.mousewheel_scroll_speed = 2;
+        st.doc.song.layers.resize(100, Default::default());
+        st.doc.song.set(500, 99, nbs_core::Note::new(0, 45));
+        frame_out(&mut st, &ctx, base_input());
+        let at = st.viewport.origin + egui::vec2(100.0, 80.0);
+        let wheel = |unit, source, y, modifiers| {
+            let mut raw = base_input();
+            raw.events.push(Event::PointerMoved(at));
+            raw.events.push(Event::MouseWheel {
+                unit, source, delta: egui::vec2(0.0, y), modifiers, phase: egui::TouchPhase::Move,
+            });
+            raw
+        };
+        frame_out(&mut st, &ctx, wheel(MouseWheelUnit::Line, MouseWheelSource::Unknown, -1.0, Modifiers::NONE));
+        assert!(st.interaction.wheel_pan[1].is_some());
+        frame_out(&mut st, &ctx, base_input());
+        let y = st.viewport.view_layer();
+        assert!(y > 0.0 && y < 2.0);
+        frame_out(&mut st, &ctx, wheel(MouseWheelUnit::Point, MouseWheelSource::Trackpad, -8.0, Modifiers::NONE));
+        assert!((st.viewport.view_layer() - y - 0.25).abs() < 1e-6);
+        assert!(st.interaction.wheel_pan.iter().all(Option::is_none));
+        let stopped = st.viewport.view_layer();
+        frame_out(&mut st, &ctx, wheel(MouseWheelUnit::Line, MouseWheelSource::Wheel, -1.0, Modifiers::SHIFT));
+        for _ in 0..10 {
+            frame_out(&mut st, &ctx, base_input());
+        }
+        assert_eq!(st.viewport.view_tick(), 2.0);
+        assert_eq!(st.viewport.view_layer(), stopped);
+    }
+
+    #[test]
     fn ctrl_wheel_on_ruler_anchors_pointer_time_and_top_visible_layer() {
         let _prefs = isolate_prefs();
         let ctx = egui::Context::default();

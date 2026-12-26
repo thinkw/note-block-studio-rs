@@ -56,6 +56,7 @@ pub struct Interaction {
     pub edge_scroll_time: Option<f64>,
     /// 正在进行的这一轮滚动（见 `grid::scroll_gesture`）。`None` = 轮与轮之间。
     pub scroll_gesture: Option<ScrollGesture>,
+    pub(crate) wheel_pan: [Option<crate::grid::WheelPan>; 2],
     pub cursor: CursorIcon,
     /// 本帧点击是否发生在网格区域（阻止弹窗误吞输入）。
     pub click_in_grid: bool,
@@ -78,6 +79,7 @@ impl Default for Interaction {
             hover: None,
             edge_scroll_time: None,
             scroll_gesture: None,
+            wheel_pan: [None; 2],
             cursor: CursorIcon::Default,
             click_in_grid: false,
             suppress_next_click: false,
@@ -163,6 +165,8 @@ pub struct InputSnapshot {
     /// 拿它当触控板判据会把鼠标带进亚格路径。本机实测一格的尾巴长 154.6 / 227.4 / 246.3 ms。
     /// 一格滚轮在这里是 `grid::NOTCH_PX`（40）像素。
     pub scroll: Vec2,
+    /// 仅明确的鼠标滚轮或 Windows 未标来源的整格滚轮启用平滑平移。
+    pub mouse_wheel: bool,
     /// `InputState::time`：给滚轮流定超时用（反应式渲染下帧数不能当时间用）。
     pub time: f64,
 }
@@ -192,6 +196,7 @@ impl InputSnapshot {
             } else {
                 crate::wheel_delta(i)
             },
+            mouse_wheel: crate::grid::mouse_wheel_input(i),
             time: i.time,
         })
     }

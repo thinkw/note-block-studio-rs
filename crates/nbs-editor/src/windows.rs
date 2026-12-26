@@ -2202,8 +2202,8 @@ fn prefs_usability(state: &mut EditorState, pg: &mut Page) {
     // 档位不是「移动视口」时数字变灰且拖不动。提示挂在整块 180×16 上（popup_set_window）。
     let speed_on = state.prefs.mousewheel == 0;
     let speed_tip = tr(
-        "The number of ticks or layers scrolled with each mouse wheel step.\nThis setting does not affect macOS trackpads.",
-        "每滚动一次鼠标滚轮所移动的刻或层数。\n此设置不影响 macOS 触控板。",
+        "Each speed level adds 32 screen pixels per wheel step, regardless of zoom.\nTrackpad scrolling is unchanged.",
+        "鼠标滚轮每格移动 32 像素 × 速度档位，不随缩放变化。\n触控板滚动保持不变。",
     );
     pg.text(
         pg.row(70.0, 150.0),
