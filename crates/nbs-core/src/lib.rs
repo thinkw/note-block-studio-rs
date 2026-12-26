@@ -14,6 +14,7 @@
 
 pub mod document;
 pub mod history;
+mod history_labels;
 pub mod instruments;
 pub mod macros;
 pub mod model;

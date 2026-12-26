@@ -614,6 +614,48 @@ impl From<SetMetaArgs> for Op {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryPage {
+    #[schemars(description = "稳定 id 或位置 index，省略为当前标签")]
+    pub tab: Option<TabRef>,
+    #[schemars(description = "从最新一条起跳过的记录数，默认 0")]
+    pub offset: Option<u32>,
+    #[schemars(description = "默认 50，最多 100，0 只返回摘要")]
+    pub limit: Option<u32>,
+}
+
+impl From<HistoryPage> for Op {
+    fn from(p: HistoryPage) -> Self {
+        Op::GetHistory {
+            offset: p.offset,
+            limit: p.limit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JumpHistory {
+    #[schemars(description = "稳定 id 或位置 index，省略为当前标签")]
+    pub tab: Option<TabRef>,
+    #[schemars(
+        description = "直接使用 get_history 中的 entries[].target，0 为最早保留状态，最大为 len"
+    )]
+    pub target: u32,
+    #[schemars(description = "建议使用 get_history 返回的 report.rev 防止历史已变化，后台写必填")]
+    pub expect_rev: Option<u64>,
+}
+
+impl From<JumpHistory> for Op {
+    fn from(p: JumpHistory) -> Self {
+        Op::JumpHistory {
+            target: p.target,
+            expect_rev: p.expect_rev,
+        }
+    }
+}
+
 /// `undo` / `redo` 共用：一个形状对应两个方向，所以转成哪个 `Op` 由调用处定。
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -113,10 +113,8 @@ pub fn op_for(name: &str, args: &Value) -> Result<Op, DispatchError> {
             Ok(Op::GetInstruments)
         }
         "get_diagnostics" => Ok(Op::GetDiagnostics),
-        "get_history" => {
-            typed::<TabOnly>(name, args)?;
-            Ok(Op::GetHistory)
-        }
+        "get_history" => Ok(typed::<crate::params::HistoryPage>(name, args)?.into()),
+        "jump_history" => Ok(typed::<crate::params::JumpHistory>(name, args)?.into()),
         "list_tabs" => Ok(Op::ListTabs),
         "switch_tab" => Ok(typed::<SwitchTab>(name, args)?.into()),
         "close_tab" => Ok(typed::<CloseTab>(name, args)?.into()),
@@ -304,6 +302,7 @@ mod tests {
             "get_instruments",
             "get_diagnostics",
             "get_history",
+            "jump_history",
             "list_tabs",
             "switch_tab",
             "close_tab",
@@ -440,6 +439,31 @@ mod tests {
     }
 
     /// 缺必填参数要报错，不能退成「当没给处理」——那会把一次写变成另一次写。
+    #[test]
+    fn history_arguments_match_the_wire() {
+        assert_eq!(
+            op_for("get_history", &json!({})).unwrap(),
+            serde_json::from_value::<Op>(json!({"kind":"get_history"})).unwrap()
+        );
+        assert_eq!(
+            op_for("get_history", &json!({"offset":50,"limit":25})).unwrap(),
+            Op::GetHistory {
+                offset: Some(50),
+                limit: Some(25)
+            }
+        );
+        assert_eq!(
+            op_for("jump_history", &json!({"target":0,"expect_rev":8})).unwrap(),
+            Op::JumpHistory {
+                target: 0,
+                expect_rev: Some(8)
+            }
+        );
+        assert!(op_for("jump_history", &json!({})).is_err());
+        assert!(op_for("jump_history", &json!({"target":-1})).is_err());
+        assert!(op_for("get_history", &json!({"offset":-1})).is_err());
+    }
+
     #[test]
     fn missing_required_args_are_rejected() {
         let err = op_for("export", &payload()).unwrap_err();

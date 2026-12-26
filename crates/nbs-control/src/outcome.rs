@@ -235,7 +235,24 @@ pub struct SelectionInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    /// One-based cursor immediately after this edit.
+    pub target: usize,
+    pub label: String,
+    pub applied: bool,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryInfo {
+    #[serde(default)]
+    pub entries: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub next_offset: Option<usize>,
     pub can_undo: bool,
     pub can_redo: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

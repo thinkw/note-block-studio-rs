@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use crate::history::{CellDelta, Edit, History, LayerDelta, MetaDelta};
+use crate::history_labels::{Description, count, rows};
 use crate::model::{
     short_to_panning_velocity, Layer, LockMode, Note, Song, SongMeta, FIRST_CUSTOM_INDEX, MC_KEY_MAX,
     MC_KEY_MIN,
@@ -28,6 +29,7 @@ impl Default for Document {
 pub struct Tx<'a> {
     doc: &'a mut Document,
     label: String,
+    description: Description,
     keys: BTreeSet<(u32, u32)>,
     before: Vec<(u32, u32, Option<Note>)>,
     layers_before: Option<Vec<Layer>>,
@@ -105,28 +107,36 @@ impl<'a> Tx<'a> {
             .filter(|d| !d.is_noop())
             .collect();
 
-        let layers = self.layers_before.map(|before| LayerDelta {
-            before,
-            after: self.doc.song.layers.clone(),
-        });
-        let meta = self.meta_before.map(|before| MetaDelta {
-            before,
-            after: self.doc.song.meta.clone(),
-        });
-        let selection = self
-            .track_sel
-            .then(|| (self.selection_before.clone(), self.doc.selection.clone()));
+        let layers = self
+            .layers_before
+            .filter(|old| *old != self.doc.song.layers)
+            .map(|before| LayerDelta {
+                stroke_rows: None,
+                before,
+                after: self.doc.song.layers.clone(),
+            });
+        let meta = self
+            .meta_before
+            .filter(|old| *old != self.doc.song.meta)
+            .map(|before| MetaDelta {
+                before,
+                after: self.doc.song.meta.clone(),
+            });
+        let selection = (self.track_sel && self.selection_before != self.doc.selection)
+            .then(|| (self.selection_before, self.doc.selection.clone()));
 
-        let edit = Edit {
+        let mut edit = Edit {
             label: self.label,
             cells,
             layers,
             meta,
             selection,
         };
-        if !edit.is_empty() {
-            self.doc.song.rev += 1;
+        if edit.is_empty() {
+            return;
         }
+        edit.describe(self.description, &self.doc.song);
+        self.doc.song.rev += 1;
         if extend_stroke {
             self.doc.history.extend_layer_stroke(edit);
         } else {
@@ -214,13 +224,23 @@ impl LayerStroke {
     }
 
     fn apply(&mut self, doc: &mut Document, lo: u32, hi: u32) {
+        let action = match (self.button, self.enable) {
+            (LayerButton::Mute, true) => crate::tr("Mute", "静音图层"),
+            (LayerButton::Mute, false) => crate::tr("Unmute", "取消静音"),
+            (LayerButton::Solo, true) => crate::tr("Solo", "独奏图层"),
+            (LayerButton::Solo, false) => crate::tr("Unsolo", "取消独奏"),
+            (LayerButton::Select, true) => crate::tr("Select notes", "选中图层音符"),
+            (LayerButton::Select, false) => crate::tr("Deselect notes", "取消图层音符选择"),
+        };
+        let range = (lo.min(self.anchor), hi.max(self.anchor));
+        let label = format!("{action} · {}", rows(range.0, range.1));
         match self.button {
             LayerButton::Mute | LayerButton::Solo => {
                 let mode = match self.button {
                     LayerButton::Mute => LockMode::Locked,
                     _ => LockMode::Solo,
                 };
-                let mut tx = doc.begin(crate::tr("Modify layer", "修改图层"));
+                let mut tx = doc.begin(&label);
                 tx.track_layers();
                 let mut changed = false;
                 for layer in &mut tx.song().layers[lo as usize..=hi as usize] {
@@ -230,22 +250,24 @@ impl LayerStroke {
                     }
                 }
                 if !changed {
+                    if self.started {
+                        doc.history.describe_stroke(label, range);
+                    }
                     return;
                 }
                 tx.song().dirty = true;
                 tx.finish(self.started);
             }
             LayerButton::Select => {
-                let mut tx = doc.begin(if self.enable {
-                    crate::tr("Marquee select", "框选")
-                } else {
-                    crate::tr("Compress selection", "减少选区")
-                });
+                let mut tx = doc.begin(&label);
                 tx.track_selection();
                 if self.enable {
                     let end = tx.read_song().enda;
                     let notes = collect_rect(tx.read_song(), 0, lo, end, hi, false);
                     if notes.is_empty() {
+                        if self.started {
+                            doc.history.describe_stroke(label, range);
+                        }
                         return;
                     }
                     tx.watch_notes(&notes);
@@ -256,6 +278,9 @@ impl LayerStroke {
                 } else {
                     let notes = tx.selection().remove_rect(0, lo, u32::MAX, hi);
                     if notes.is_empty() {
+                        if self.started {
+                            doc.history.describe_stroke(label, range);
+                        }
                         return;
                     }
                     tx.watch_notes(&notes);
@@ -266,6 +291,7 @@ impl LayerStroke {
                 tx.finish(self.started);
             }
         }
+        doc.history.describe_stroke(label, range);
         self.rev = doc.song.rev;
         self.started = true;
     }
@@ -314,6 +340,7 @@ impl Document {
             selection_before: self.selection.clone(),
             doc: self,
             label: label.into(),
+            description: Description::Literal,
             keys: BTreeSet::new(),
             before: Vec::new(),
             layers_before: None,
@@ -326,6 +353,7 @@ impl Document {
 
     pub fn place_note(&mut self, tick: u32, layer: u32, note: Note) {
         let mut tx = self.begin(crate::tr("Place note", "放置音符"));
+        tx.description = Description::Cell;
         tx.watch(tick, layer);
         tx.song().set(tick, layer, note.clamped());
         tx.commit();
@@ -336,6 +364,7 @@ impl Document {
             return;
         }
         let mut tx = self.begin(crate::tr("Delete note", "删除音符"));
+        tx.description = Description::Cell;
         tx.watch(tick, layer);
         tx.song().remove(tick, layer);
         tx.commit();
@@ -344,6 +373,7 @@ impl Document {
     /// 点击已有音符：用当前画笔覆盖其属性。
     pub fn change_note(&mut self, tick: u32, layer: u32, note: Note) {
         let mut tx = self.begin(crate::tr("Modify note", "修改音符"));
+        tx.description = Description::Cell;
         tx.watch(tick, layer);
         tx.song().set(tick, layer, note.clamped());
         tx.commit();
@@ -353,6 +383,7 @@ impl Document {
     /// 微调的 ±1200，不能走 [`Note::clamped`]（原版 `add_block_manual` 就是直接赋值）。
     pub fn place_note_raw(&mut self, tick: u32, layer: u32, note: Note) {
         let mut tx = self.begin(crate::tr("Place note", "放置音符"));
+        tx.description = Description::Cell;
         tx.watch(tick, layer);
         tx.song().set(tick, layer, note);
         tx.commit();
@@ -361,6 +392,7 @@ impl Document {
     /// 同 [`Self::place_note_raw`]：覆盖已有事件乐器的属性，历史标签用「修改音符」。
     pub fn change_note_raw(&mut self, tick: u32, layer: u32, note: Note) {
         let mut tx = self.begin(crate::tr("Modify note", "修改音符"));
+        tx.description = Description::Cell;
         tx.watch(tick, layer);
         tx.song().set(tick, layer, note);
         tx.commit();
@@ -369,7 +401,10 @@ impl Document {
     /// 编辑窗口「确定」（原版 `h_changeblock`）：速度变换只改 pit，
     /// key / 力度 / 声像保持原样。
     pub fn set_event_tempo(&mut self, tick: u32, layer: u32, bpm: i64) {
-        let mut tx = self.begin(crate::tr("Modify note", "修改音符"));
+        let mut tx = self.begin(format!(
+            "{} · {bpm} BPM",
+            crate::tr("Tempo change", "修改变速器")
+        ));
         tx.watch(tick, layer);
         if let Some(mut note) = tx.song().get(tick, layer) {
             note.pitch = bpm as i16;
@@ -380,7 +415,10 @@ impl Document {
 
     /// 编辑窗口「确定」：消音器写起始层（pit）和终止层（pan+vel 短编码）。
     pub fn set_event_stopper(&mut self, tick: u32, layer: u32, start: i64, until: u64) {
-        let mut tx = self.begin(crate::tr("Modify note", "修改音符"));
+        let mut tx = self.begin(format!(
+            "{} · {start}–{until}",
+            crate::tr("Set stopper", "设置消音范围")
+        ));
         tx.watch(tick, layer);
         if let Some(mut note) = tx.song().get(tick, layer) {
             note.pitch = start as i16;
@@ -412,7 +450,10 @@ impl Document {
         if self.selection.is_empty() {
             return;
         }
-        let mut tx = self.begin(crate::tr("Commit selection", "落定选区"));
+        let mut tx = self.begin(count(
+            crate::tr("Deselect", "取消选择"),
+            self.selection.len(),
+        ));
         tx.track_selection();
         place_selection_in_tx(&mut tx);
         tx.commit();
@@ -447,11 +488,7 @@ impl Document {
         if ax > bx || ay > by {
             return;
         }
-        let mut tx = self.begin(if copy {
-            crate::tr("Copy marquee", "复制框选")
-        } else {
-            crate::tr("Marquee select", "框选")
-        });
+        let mut tx = self.begin(String::new());
         tx.track_selection();
 
         // 非加选时，先把旧浮动选区落回歌曲，保证新框选的坐标是对的。
@@ -463,6 +500,7 @@ impl Document {
         let collected = collect_rect(tx.read_song(), ax, ay, bx, by, include_locked);
 
         if collected.is_empty() {
+            tx.label = count(crate::tr("Deselect", "取消选择"), tx.selection_before.len());
             // 空矩形：仅落定已有选区（等价「取消选择」），仍要提交事务。
             tx.commit();
             return;
@@ -473,6 +511,21 @@ impl Document {
                 tx.song().remove(*t, *l);
             }
         }
+        let action = if copy {
+            crate::tr("Copy selection", "复制框选音符")
+        } else if additive {
+            crate::tr("Extend selection", "追加选择")
+        } else if include_locked
+            && ax == 0
+            && ay == 0
+            && bx >= tx.read_song().enda
+            && by >= tx.read_song().endb
+        {
+            crate::tr("Select all", "全选音符")
+        } else {
+            crate::tr("Select notes", "框选音符")
+        };
+        tx.label = count(action, collected.len());
         tx.selection().merge_absolute(&collected);
         tx.commit();
     }
@@ -489,12 +542,13 @@ impl Document {
     /// 按乐器选择全部音符。`invert = true` 对应原版的「选择除该乐器之外的全部」。
     /// 语义与 select_rect 一致：选中即摘出为浮动选区。
     pub fn select_by_instrument(&mut self, instrument: u8, invert: bool) {
+        let action = if invert {
+            crate::tr("Select all but this instrument", "选择除该乐器")
+        } else {
+            crate::tr("Select by instrument", "按乐器选择")
+        };
         self.select_where(
-            if invert {
-                crate::tr("Select all but this instrument", "选择除该乐器")
-            } else {
-                crate::tr("Select by instrument", "按乐器选择")
-            },
+            &format!("{action} · {}", self.song.instrument_name(instrument)),
             |n| (n.instrument == instrument) != invert,
         );
     }
@@ -504,7 +558,11 @@ impl Document {
     /// 兼容性窗口「选择过低的音符 / 选择过高的音符」两个按钮走的就是它。
     pub fn select_outside(&mut self, lower: bool, higher: bool) {
         self.select_where(
-            crate::tr("Select notes outside range", "选择范围外的音符"),
+            match (lower, higher) {
+                (true, false) => crate::tr("Select low notes", "选择过低音符"),
+                (false, true) => crate::tr("Select high notes", "选择过高音符"),
+                _ => crate::tr("Select notes outside range", "选择范围外的音符"),
+            },
             |n| (lower && n.key < MC_KEY_MIN) || (higher && n.key > MC_KEY_MAX),
         );
     }
@@ -538,6 +596,7 @@ impl Document {
         for (t, l, _) in &keep {
             tx.song().remove(*t, *l);
         }
+        tx.label = count(label, keep.len());
         tx.selection().merge_absolute(&keep);
         tx.commit();
     }
@@ -606,7 +665,11 @@ impl Document {
         if self.selection.is_empty() {
             return;
         }
-        let mut tx = self.begin(crate::tr("Delete selection", "删除选区"));
+        self.remove_selection(crate::tr("Delete notes", "删除音符"));
+    }
+
+    fn remove_selection(&mut self, action: &str) {
+        let mut tx = self.begin(count(action, self.selection.len()));
         tx.track_selection();
         *tx.selection() = Selection::new();
         tx.commit();
@@ -621,7 +684,12 @@ impl Document {
     pub fn commit_selection_move(&mut self, before: SelectionSnapshot) {
         self.selection.clamp_origin();
         let after = self.selection.clone();
-        let mut tx = self.begin(crate::tr("Move selection", "移动选区"));
+        let copied = before.notes.first().is_some_and(|n| {
+            let t = before.x + n.dx as i64;
+            let l = before.y + n.dy as i64;
+            t >= 0 && l >= 0 && self.song.get(t as u32, l as u32) == Some(n.note)
+        });
+        let mut tx = self.begin(crate::history_labels::movement(&before, &after, copied));
         tx.track_selection();
         // 覆盖事务捕获的 before（begin 时捕获的是当前值）。
         tx.selection_before = before;
@@ -638,6 +706,7 @@ impl Document {
         tx.track_selection();
         let (ax, ay, bx, by) = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
         let removed = tx.selection().remove_rect(ax, ay, bx, by);
+        tx.label = count(crate::tr("Deselect notes", "移出选区"), removed.len());
         for (t, l, _) in &removed {
             tx.watch(*t, *l);
         }
@@ -662,7 +731,7 @@ impl Document {
             return;
         }
         self.copy_selection();
-        self.delete_selection();
+        self.remove_selection(crate::tr("Cut notes", "剪切音符"));
     }
 
     /// 粘贴到 `(x, y)`：先落定旧选区，再生成一个新的浮动选区。
@@ -677,7 +746,7 @@ impl Document {
             n.dx -= left;
             n.dy -= top;
         }
-        let mut tx = self.begin(crate::tr("Paste", "粘贴"));
+        let mut tx = self.begin(count(crate::tr("Paste notes", "粘贴音符"), items.len()));
         tx.track_selection();
         place_selection_in_tx(&mut tx);
 
@@ -727,6 +796,7 @@ impl Document {
         }
         let mut tx = self.begin(label);
         tx.track_selection();
+        tx.description = Description::Batch;
         tx.selection().change_all(|n| f(n));
         tx.commit();
     }
@@ -780,7 +850,11 @@ impl Document {
 
     pub fn insert_layer(&mut self, at: u32) {
         let at = at.min(self.song.layers.len() as u32);
-        let mut tx = self.begin(crate::tr("Add layer", "添加图层"));
+        let mut tx = self.begin(format!(
+            "{} · {}",
+            crate::tr("Add layer", "添加图层"),
+            rows(at, at)
+        ));
         tx.track_layers();
         remap_layers(&mut tx, at, |l| Some(l + 1));
         tx.song().layers.insert(at as usize, Layer::default());
@@ -796,7 +870,11 @@ impl Document {
         if self.song.layers.len() <= 1 || at as usize >= self.song.layers.len() {
             return;
         }
-        let mut tx = self.begin(crate::tr("Delete layer", "删除图层"));
+        let mut tx = self.begin(format!(
+            "{} · {}",
+            crate::tr("Delete layer", "删除图层"),
+            rows(at, at)
+        ));
         tx.track_layers();
         // 先把浮动选区落定，避免层号变化后选区错位。
         place_selection_in_tx(&mut tx);
@@ -811,7 +889,12 @@ impl Document {
             return;
         }
         let from = a.min(b);
-        let mut tx = self.begin(crate::tr("Move layer", "移动图层"));
+        let mut tx = self.begin(format!(
+            "{} · {} ↔ {}",
+            crate::tr("Swap layers", "交换图层"),
+            a + 1,
+            b + 1
+        ));
         tx.track_layers();
         remap_layers(&mut tx, from, |l| {
             if l == a {
@@ -835,7 +918,12 @@ impl Document {
             return;
         }
         let lo = from.min(to);
-        let mut tx = self.begin(crate::tr("Move layer", "移动图层"));
+        let mut tx = self.begin(format!(
+            "{} · {} → {}",
+            crate::tr("Move layer", "移动图层"),
+            from + 1,
+            to + 1
+        ));
         tx.track_layers();
         // 先落定浮动选区：层号一顺延，还挂在选区里的音符会对不上原来的层。
         place_selection_in_tx(&mut tx);
@@ -867,6 +955,7 @@ impl Document {
             return;
         }
         let mut tx = self.begin(crate::tr("Modify layer", "修改图层"));
+        tx.description = Description::Layer;
         tx.track_layers();
         if let Some(layer) = tx.song().layers.get_mut(index as usize) {
             f(layer);

@@ -30,7 +30,7 @@ pub enum DragMode {
     },
     DragScrollbarH { grab: f32 },
     DragScrollbarV { grab: f32 },
-    DragMarker,
+    DragMarker { marker_start: f64, pointer_start: f64 },
     /// 原版 `timeline_pressa >= 0`：在标尺空白处按下、还没横向拖开。
     /// 拖开 → 画一段区间（[`DragMode::DragSectionEnd`]）；原地松开 → 播放头跳过去。
     PressTimeline {

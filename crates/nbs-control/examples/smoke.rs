@@ -267,7 +267,13 @@ fn run(config: &Path, work: &Path) -> i32 {
             args: None,
         }),
     );
-    show("GetHistory", client.request(Op::GetHistory));
+    show(
+        "GetHistory",
+        client.request(Op::GetHistory {
+            offset: None,
+            limit: None,
+        }),
+    );
 
     // 播放：起一秒钟再看位置。
     show(

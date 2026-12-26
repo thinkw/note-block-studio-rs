@@ -384,7 +384,12 @@ pub enum Op {
     GetSelection,
     GetInstruments,
     GetDiagnostics,
-    GetHistory,
+    GetHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
     /// 标签清单；读取不切标签。
     ListTabs,
     /// 切到指定标签，播放与交互按原版 set_song 归零。
@@ -486,6 +491,11 @@ pub enum Op {
     },
     SetMeta {
         meta: SetMeta,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_rev: Option<u64>,
+    },
+    JumpHistory {
+        target: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect_rev: Option<u64>,
     },
@@ -636,7 +646,7 @@ impl Op {
                 | Op::GetSelection
                 | Op::GetInstruments
                 | Op::GetDiagnostics
-                | Op::GetHistory
+                | Op::GetHistory { .. }
                 | Op::ListTabs
                 | Op::JobStatus { .. }
                 | Op::JobList
@@ -678,6 +688,7 @@ impl Op {
                 | Op::LayerUpdate { .. }
                 | Op::LayerMove { .. }
                 | Op::SetMeta { .. }
+                | Op::JumpHistory { .. }
                 | Op::Undo { .. }
                 | Op::Redo { .. }
         )
@@ -696,6 +707,7 @@ impl Op {
             | Op::LayerUpdate { expect_rev, .. }
             | Op::LayerMove { expect_rev, .. }
             | Op::SetMeta { expect_rev, .. }
+            | Op::JumpHistory { expect_rev, .. }
             | Op::Undo { expect_rev, .. }
             | Op::Redo { expect_rev, .. } => *expect_rev,
             _ => None,

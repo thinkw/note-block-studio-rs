@@ -45,9 +45,9 @@ pub use midi::{
     MidiChannelPlan, MidiDrumPlan, MidiEnhancedReport, MidiPartPlan, MidiPlan, MidiTrackInfo,
 };
 pub use outcome::{
-    ActionInfo, BarOverview, ChangeReport, Data, Diagnostics, ErrorCode, ErrorInfo, HistoryInfo,
-    InstrumentInfo, JobInfo, JobStatus, LayerInfo, NoteCell, NoteRun, Outcome, SelectionInfo,
-    Snapshot, TabInfo,
+    ActionInfo, BarOverview, ChangeReport, Data, Diagnostics, ErrorCode, ErrorInfo, HistoryEntry,
+    HistoryInfo, InstrumentInfo, JobInfo, JobStatus, LayerInfo, NoteCell, NoteRun, Outcome,
+    SelectionInfo, Snapshot, TabInfo,
 };
 pub use transcribe::TranscribeOptions;
 pub use server::{ControlServer, ServerConfig};

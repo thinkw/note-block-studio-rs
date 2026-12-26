@@ -386,7 +386,7 @@ fn is_tab_read(op: &Op) -> bool {
             | Op::GetLayers { .. }
             | Op::GetSelection
             | Op::GetInstruments
-            | Op::GetHistory
+            | Op::GetHistory { .. }
     )
 }
 
@@ -630,9 +630,13 @@ fn execute_active(
             Data::Diagnostics(Box::new(diagnostics(state))),
             String::new(),
         ),
-        Op::GetHistory => ok_data(
+        Op::GetHistory { offset, limit } => ok_data(
             state,
-            Data::History(Box::new(history_info(state))),
+            Data::History(Box::new(history_info(
+                state,
+                offset.unwrap_or(0),
+                limit.unwrap_or(50),
+            ))),
             String::new(),
         ),
         // 任务表只动自己的记录，不碰工程，弹窗挡着也照样能查、能取消。
@@ -1387,9 +1391,7 @@ fn write(
                 }
             };
             // 属性改动不涉及层号重映射，一条事务里全部写完：一次调用 = 一次撤销。
-            let mut tx = state.doc.begin(say("修改图层", "Modify layer"));
-            tx.track_layers();
-            if let Some(layer) = tx.song().layers.get_mut(*index as usize) {
+            state.doc.set_layer(*index, |layer| {
                 if let Some(name) = &set.name {
                     layer.name = name.clone();
                 }
@@ -1402,8 +1404,7 @@ fn write(
                 if let Some(mode) = lock {
                     layer.lock = mode;
                 }
-            }
-            tx.commit();
+            });
             // 只回声被改的这一层：整张层表按层数算字节，改一层属性回十来 KB 没人读。
             let echo = layer_row(state, *index);
             let name = echo.as_ref().map(|l| l.name.clone()).unwrap_or_default();
@@ -1545,6 +1546,33 @@ fn write(
                 say(
                     format!("已修改元数据：{}", changed.join(", ")),
                     format!("Updated metadata: {}", changed.join(", ")),
+                ),
+            ))
+        }
+        Op::JumpHistory { target, expect_rev } => {
+            rev_check(*expect_rev, state.doc.song.rev)?;
+            let target = *target as usize;
+            let len = state.doc.history.len();
+            if target > len {
+                return Err(bad(
+                    format!("历史步号应在 0–{len} 之间"),
+                    format!("History target must be in 0..={len}"),
+                ));
+            }
+            let from = state.doc.history.cursor();
+            if from != target {
+                if active {
+                    run_command(state, ctx, Command::HistoryJump(target));
+                } else {
+                    // A parked document must not stop playback or move the active viewport.
+                    state.doc.jump_history(target);
+                }
+            }
+            Ok((
+                Some(Data::History(Box::new(history_info(state, 0, 0)))),
+                say(
+                    format!("历史位置 {from} → {target}"),
+                    format!("History {from} → {target}"),
                 ),
             ))
         }
@@ -3009,7 +3037,7 @@ fn roll(
         String::new()
     };
     Ok((
-        Some(Data::History(Box::new(history_info(state)))),
+        Some(Data::History(Box::new(history_info(state, 0, 0)))),
         say(
             format!("已{} {done} 步{tail}", if undo { "撤销" } else { "重做" }),
             format!(
@@ -3721,9 +3749,33 @@ fn selection_info(selection: &nbs_core::selection::Selection) -> SelectionInfo {
     }
 }
 
-fn history_info(state: &EditorState) -> HistoryInfo {
+fn history_info(state: &EditorState, offset: u32, limit: u32) -> HistoryInfo {
     let history = &state.doc.history;
+    let offset = offset as usize;
+    let limit = limit.min(100) as usize;
+    let end = history.len().saturating_sub(offset);
+    let start = end.saturating_sub(limit);
+    let entries = (start..end)
+        .rev()
+        .map(|index| {
+            let target = index + 1;
+            nbs_control::HistoryEntry {
+                target,
+                label: history
+                    .get(index)
+                    .expect("index within history")
+                    .label
+                    .clone(),
+                applied: target <= history.cursor(),
+                current: target == history.cursor(),
+            }
+        })
+        .collect();
     HistoryInfo {
+        entries,
+        offset,
+        limit,
+        next_offset: (limit > 0 && start > 0).then(|| history.len() - start),
         can_undo: history.can_undo(),
         can_redo: history.can_redo(),
         undo_label: history.undo_label().map(str::to_string),
@@ -5913,6 +5965,25 @@ mod tests {
         assert_eq!(h.state.active_tab(), Some(first));
         assert_eq!(h.state.audio_rev, audio_rev);
 
+        let cursor = out.report.history_cursor;
+        let mut out = out;
+        for target in [cursor - 1, cursor] {
+            let rev = out.report.rev;
+            out = execute(
+                &mut h.state,
+                &h.ctx,
+                &h.channel,
+                Some(&tab),
+                &Op::JumpHistory {
+                    target: target as u32,
+                    expect_rev: Some(rev),
+                },
+            );
+            assert!(out.ok, "{:?}", out.error);
+            assert_eq!(out.report.history_cursor, target);
+            assert_eq!(h.state.active_tab(), Some(first));
+            assert_eq!(h.state.audio_rev, audio_rev);
+        }
         let rev = out.report.rev;
         let out = execute(
             &mut h.state,
@@ -6041,6 +6112,62 @@ mod tests {
                 "{key} 是承诺的可播边界，编辑器却说它超窗"
             );
         }
+    }
+
+    #[test]
+    fn history_pages_use_absolute_targets_and_preserve_redo() {
+        let _prefs = crate::isolate_prefs();
+        let mut h = Harness::new();
+        h.empty_song();
+        for tick in 0..515 {
+            h.state
+                .doc
+                .place_note(tick, 0, nbs_core::model::Note::new(0, 45));
+        }
+        let rev = h.state.doc.song.rev;
+        let page = |offset, limit| Op::GetHistory { offset, limit };
+        let jump = |target, expect_rev| Op::JumpHistory { target, expect_rev };
+        let info = |out: Outcome| match out.data {
+            Some(Data::History(data)) => data,
+            other => panic!("unexpected history response {other:?}"),
+        };
+        let first = info(h.run(&page(None, None)));
+        assert_eq!(
+            (first.len, first.entries.len(), first.next_offset),
+            (512, 50, Some(50))
+        );
+        assert!(first.entries[0].current);
+        let mut targets = Vec::new();
+        let mut offset = Some(0);
+        while let Some(at) = offset {
+            let p = info(h.run(&page(Some(at), Some(500))));
+            assert!(p.entries.len() <= 100);
+            targets.extend(p.entries.iter().map(|entry| entry.target));
+            offset = p.next_offset.map(|n| n as u32);
+        }
+        assert_eq!(targets, (1..=512).rev().collect::<Vec<_>>());
+        assert!(info(h.run(&page(Some(u32::MAX), None))).entries.is_empty());
+        assert!(info(h.run(&page(None, Some(0)))).entries.is_empty());
+        assert_eq!(
+            h.run(&jump(513, None)).error.unwrap().code,
+            ErrorCode::BadArgument
+        );
+        assert_eq!(
+            h.run(&jump(7, Some(rev + 1))).error.unwrap().code,
+            ErrorCode::RevConflict
+        );
+        assert_eq!(h.run(&jump(512, Some(rev))).report.rev, rev);
+        let out = h.run(&jump(7, Some(rev)));
+        assert_eq!(out.report.cells_changed, 505);
+        let p = info(h.run(&page(Some(504), Some(3))));
+        assert!(!p.entries[0].applied);
+        assert!(p.entries[1].current && p.entries[1].applied);
+        assert_eq!(p.entries[1].target, 7);
+        assert_eq!(p.undo_label.as_ref(), Some(&p.entries[1].label));
+        assert!(info(h.run(&jump(0, None))).can_redo);
+        assert_eq!(h.state.doc.song.total_blocks, 3);
+        assert_eq!(info(h.run(&jump(512, None))).cursor, 512);
+        assert_eq!(h.state.doc.song.total_blocks, 515);
     }
 
     #[test]

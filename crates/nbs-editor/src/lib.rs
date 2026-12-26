@@ -5360,7 +5360,7 @@ mod gui_window_tests {
         }
     }
 
-    /// 端口自加（刀2）：编辑菜单里「最近操作……」子菜单逐条画出「序号 · 动作名 · 范围」，
+    /// 端口自加（刀2）：编辑菜单里「操作历史……」子菜单逐条画出「序号 · 动作名 · 范围」，
     /// 最新一步排最前，`●` 标在当前位置那一条上（点它什么都不会发生，所以是灰的）。
     /// 原版 Edit 菜单只有 Undo / Redo 两行，16 格历史表从不显示动作名。
     #[test]
@@ -5378,7 +5378,7 @@ mod gui_window_tests {
             .doc
             .place_note(40, 2, nbs_core::model::Note::new(0, 45));
         click_text(&mut state, &ctx, "编辑");
-        click_text(&mut state, &ctx, "最近操作……");
+        click_text(&mut state, &ctx, "操作历史……");
         let rows = drawn_at(&mut state, &ctx);
         let y_of = |t: &str| {
             rows.iter()
@@ -5386,9 +5386,66 @@ mod gui_window_tests {
                 .map(|(_, pos)| pos.y)
                 .unwrap_or_else(|| panic!("子菜单里没画出「{t}」，实得：{rows:?}"))
         };
-        let newest = y_of("● 2. 放置音符  (tick 40–40 · 层 2–2)");
-        let oldest = y_of("1. 放置音符  (tick 3–3 · 层 1–1)");
+        let newest = y_of("● 2. 放置音符 · Harp F#4");
+        let oldest = y_of("1. 放置音符 · Harp F#4");
         assert!(newest < oldest, "最新的一步要排在更上面");
+    }
+
+    #[test]
+    fn history_opens_at_old_cursor_and_can_jump_to_initial_state() {
+        let _zh = crate::LangGuard::set(1);
+        let ctx = egui::Context::default();
+        let mut state = state_with_selection();
+        state.theme.apply(&ctx);
+        state.doc.replace_song(nbs_core::model::Song::new());
+        for tick in 0..80 {
+            state
+                .doc
+                .place_note(tick, 0, nbs_core::model::Note::new(0, 45));
+        }
+        state.doc.jump_history(3);
+        click_text(&mut state, &ctx, "编辑");
+        click_text(&mut state, &ctx, "操作历史……");
+        let rows = drawn_texts(&mut state, &ctx);
+        assert!(rows.iter().any(|s| s.starts_with("● 3. ")), "{rows:?}");
+        assert!(!rows.iter().any(|s| s.starts_with("80. ")));
+        click_text(&mut state, &ctx, "初始状态");
+        assert_eq!(state.doc.history.cursor(), 0);
+        assert_eq!(state.doc.history.len(), 80);
+        assert_eq!(state.doc.song.total_blocks, 0);
+    }
+
+    #[test]
+    fn wheel_scrolls_history_beyond_first_page() {
+        let _zh = crate::LangGuard::set(1);
+        let ctx = egui::Context::default();
+        let mut state = state_with_selection();
+        state.theme.apply(&ctx);
+        state.doc.replace_song(nbs_core::model::Song::new());
+        for tick in 0..40 {
+            state
+                .doc
+                .place_note(tick, 0, nbs_core::model::Note::new(0, 45));
+        }
+        click_text(&mut state, &ctx, "编辑");
+        click_text(&mut state, &ctx, "操作历史……");
+        let out = frame_out(&mut state, &ctx, base_input());
+        let p = text_center_if(&out.shapes, |s| s.starts_with("35. "));
+        for _ in 0..12 {
+            let mut input = base_input();
+            input.events.push(egui::Event::PointerMoved(p));
+            input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                delta: egui::vec2(0.0, -160.0),
+                modifiers: Default::default(),
+            });
+            frame_out(&mut state, &ctx, input);
+        }
+        let rows = drawn_texts(&mut state, &ctx);
+        assert!(rows.iter().any(|s| s == "初始状态"), "{rows:?}");
+        assert_eq!(state.doc.history.cursor(), 40);
     }
 
     /// 上屏检查（「代码里有 ≠ 看得见」）：撤销之后，被撤掉的那一格必须真在网格上描出

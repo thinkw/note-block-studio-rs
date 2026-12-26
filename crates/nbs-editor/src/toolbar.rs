@@ -344,32 +344,33 @@ pub fn show_menu_bar(state: &mut EditorState, ui: &mut Ui) {
         // 原版 `if (!isplayer) if (draw_tab("Edit"))`：播放器连页签都不画。
         if !state.player {
             let menu = ui.menu_button(tr("Edit", "编辑"), |ui| {
-                let undo = state
-                    .doc
-                    .history
-                    .undo_label()
-                    .unwrap_or(tr("Undo", "撤销"))
-                    .to_string();
-                let redo = state
-                    .doc
-                    .history
-                    .redo_label()
-                    .unwrap_or(tr("Redo", "重做"))
-                    .to_string();
-                // 动作名出自 nbs-core 的历史记录（那边还没接入多语言），固定前缀走 tr。
-                if ui
-                    .button(format!("{}: {undo}  Ctrl+Z", tr("Undo", "撤销")))
-                    .clicked()
-                {
-                    state.emit(Command::Undo);
-                    ui.close();
-                }
-                if ui
-                    .button(format!("{}: {redo}  Ctrl+Y", tr("Redo", "重做")))
-                    .clicked()
-                {
-                    state.emit(Command::Redo);
-                    ui.close();
+                for (verb, action, shortcut, cmd) in [
+                    (
+                        tr("Undo", "撤销"),
+                        state.doc.history.undo_label().map(str::to_owned),
+                        "Ctrl+Z",
+                        Command::Undo,
+                    ),
+                    (
+                        tr("Redo", "重做"),
+                        state.doc.history.redo_label().map(str::to_owned),
+                        "Ctrl+Y",
+                        Command::Redo,
+                    ),
+                ] {
+                    let title = action
+                        .as_ref()
+                        .map_or_else(|| verb.to_string(), |s| format!("{verb}: {s}"));
+                    if ui
+                        .add_enabled(
+                            action.is_some(),
+                            egui::Button::new(format!("{title}  {shortcut}")),
+                        )
+                        .clicked()
+                    {
+                        state.emit(cmd);
+                        ui.close();
+                    }
                 }
                 history_submenu(state, ui);
                 ui.separator();
@@ -635,56 +636,143 @@ pub(crate) fn macros_menu_items() -> [(&'static str, Option<&'static str>, char,
     ]
 }
 
-/// 「最近操作」一次列几步。原版的历史表本来就是 16 格
-/// （`control_create.gml:259-260` 的 `historylen` / `history[a, 0..15]`），
-/// 端口把容量放大到了 512，列表仍只列最近这些，菜单才不会长到屏幕外。
-const HISTORY_ROWS: usize = 15;
-
-/// 端口自加（用户要求的「鼠标放上去展开最近的操作」）：编辑菜单 Undo/Redo 两行下面的
-/// 子菜单，最新的一步排最前，每行是「序号 · 动作名 · 拍/层范围」，`●` 标出当前位置。
-/// 点一行 = 连着撤 / 做到那一步之后（`Command::HistoryJump`）。
-/// 原版没有这块：Edit 菜单只有 Undo / Redo 两行（`menu_click.gml:74-75`），
-/// 那张 16 格历史表从来不显示动作名。
-fn history_submenu(state: &mut EditorState, ui: &mut Ui) {
-    ui.menu_button(tr("Recent steps...", "最近操作……"), |ui| {
-        let (len, cursor) = (state.doc.history.len(), state.doc.history.cursor());
-        // 先把要显示的几行取成字符串，避免边画按钮边借着历史栈（点击要改 state）。
-        let rows: Vec<(usize, String, bool)> = state
-            .doc
-            .history
-            .entries()
-            .skip(len.saturating_sub(HISTORY_ROWS))
-            .map(|(index, edit)| {
-                let mut text = edit.label.clone();
-                if let Some(scope) = edit.scope() {
-                    let (t0, l0, t1, l1) = scope.bounds;
-                    // `tick` 中英同词（端口里早有「循环起点 tick」这类写法），避免和
-                    // 表示 beat 的「拍」撞车。
-                    text.push_str(&format!(
-                        "  (tick {t0}–{t1} · {} {l0}–{l1})",
-                        tr("layer", "层")
-                    ));
+fn history_details(edit: &nbs_core::history::Edit) -> String {
+    let mut lines = vec![edit.label.clone()];
+    if let Some(d) = &edit.layers {
+        use nbs_core::model::LockMode;
+        if d.before.len() != d.after.len() {
+            lines.push(format!(
+                "{}  {} → {}",
+                tr("Layers", "图层数"),
+                d.before.len(),
+                d.after.len()
+            ));
+        } else {
+            let (first, last) = d
+                .stroke_rows
+                .unwrap_or((0, d.before.len().saturating_sub(1) as u32));
+            let pairs = d
+                .before
+                .iter()
+                .zip(&d.after)
+                .skip(first as usize)
+                .take((last - first + 1) as usize);
+            let changed = pairs.clone().filter(|(a, b)| a != b).count();
+            lines.push(format!(
+                "{}  {changed}",
+                tr("Changed layers", "实际修改的图层数")
+            ));
+            if d.stroke_rows.is_some() {
+                for (mode, name) in [
+                    (LockMode::Locked, tr("Muted", "静音")),
+                    (LockMode::Solo, tr("Solo", "独奏")),
+                ] {
+                    let before = pairs.clone().filter(|(a, _)| a.lock == mode).count();
+                    let after = pairs.clone().filter(|(_, b)| b.lock == mode).count();
+                    if before + after > 0 {
+                        lines.push(format!("{name}  {before} → {after} {}", tr("layers", "层")));
+                    }
                 }
-                (index, text, index + 1 == cursor)
-            })
-            .collect();
-        if rows.is_empty() {
+            }
+        }
+    }
+    if let Some((a, b)) = &edit.selection {
+        for (label, sel) in [
+            (tr("Selection before", "原选区"), a),
+            (tr("Selection after", "新选区"), b),
+        ] {
+            if let Some((x, y, r, s)) = sel.bounds() {
+                lines.push(format!(
+                    "{label}  {} · tick {x}–{r} · {} {}–{}",
+                    sel.len(),
+                    tr("Layers", "层"),
+                    y + 1,
+                    s + 1
+                ));
+            }
+        }
+    }
+    if let Some(first) = edit.cells.first() {
+        let (x, y, r, s) = edit.cells.iter().fold(
+            (first.tick, first.layer, first.tick, first.layer),
+            |(x, y, r, s), c| (x.min(c.tick), y.min(c.layer), r.max(c.tick), s.max(c.layer)),
+        );
+        lines.push(format!(
+            "{}  {} · tick {x}–{r} · {} {}–{}",
+            tr("Changed cells", "变化格数"),
+            edit.cells.len(),
+            tr("Layers", "层"),
+            y + 1,
+            s + 1
+        ));
+    }
+    lines.join("\n")
+}
+
+fn history_submenu(state: &mut EditorState, ui: &mut Ui) {
+    ui.menu_button(tr("History…", "操作历史……"), |ui| {
+        let history = &state.doc.history;
+        if history.is_empty() {
             ui.label(tr("No steps yet", "还没有操作"));
             return;
         }
-        for (index, text, current) in rows.into_iter().rev() {
-            // `●` 那行就是当前状态，点它什么都不会发生，直接灰掉。
-            let label = format!("{}{}. {text}", if current { "● " } else { "" }, index + 1);
-            if ui.add_enabled(!current, egui::Button::new(label)).clicked() {
-                state.emit(Command::HistoryJump(index + 1));
-                ui.close();
-            }
+        let (len, cursor) = (history.len(), history.cursor());
+        let screen = ui.ctx().content_rect();
+        let width = (screen.width() * 0.55).clamp(160.0, 380.0);
+        ui.set_width(width);
+        let row = ui
+            .spacing()
+            .interact_size
+            .y
+            .max(ui.text_style_height(&egui::TextStyle::Button) + 6.0);
+        let stride = row + ui.spacing().item_spacing.y;
+        let height = (stride * 15.0).min((screen.height() - 80.0).max(row));
+        let frame = ui.ctx().cumulative_frame_nr();
+        let id = ui.scope_id().with("history-open");
+        let opening = ui.data_mut(|data| {
+            let last = data.get_temp::<u64>(id);
+            data.insert_temp(id, frame);
+            last.is_none_or(|n| n + 1 < frame)
+        });
+        let mut area = egui::ScrollArea::vertical().max_height(height);
+        if opening {
+            let offset = (len - cursor) as f32 * stride - (height - row) * 0.5;
+            area = area.vertical_scroll_offset(offset.max(0.0));
         }
-        if len > HISTORY_ROWS {
-            ui.label(tr(
-                "Only the latest steps are listed; the stack keeps more.",
-                "列表只列最近这几步，栈里还有更早的。",
-            ));
+        let mut jump = None;
+        area.show_rows(ui, row, len + 1, |ui, range| {
+            for i in range {
+                let target = len - i;
+                let edit = target.checked_sub(1).and_then(|i| history.get(i));
+                let label = match edit {
+                    Some(e) => format!("{target}. {}", e.label),
+                    None => tr("Initial state", "初始状态").to_owned(),
+                };
+                let current = target == cursor;
+                let text = if current {
+                    egui::RichText::new(format!("● {label}")).strong()
+                } else if target > cursor {
+                    egui::RichText::new(label).weak()
+                } else {
+                    egui::RichText::new(label)
+                };
+                let button = egui::Button::new(text).selected(current).truncate();
+                let response = ui.add_sized([ui.available_width(), row], button);
+                if !current && response.clicked() {
+                    jump = Some(target);
+                }
+                response.on_hover_ui(|ui| {
+                    if let Some(edit) = edit {
+                        ui.label(history_details(edit));
+                    } else {
+                        ui.label(tr("Earliest retained state", "当前历史栈能回到的最早状态"));
+                    }
+                });
+            }
+        });
+        if let Some(target) = jump {
+            state.emit(Command::HistoryJump(target));
+            ui.close();
         }
     });
 }

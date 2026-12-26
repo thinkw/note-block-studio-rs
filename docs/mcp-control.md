@@ -12,16 +12,10 @@ cargo build --release -p nbs-app -p nbs-mcp
 桥接是个薄壳：它在 MCP 那一侧讲 stdio，在编辑器那一侧连本机回环端口，自己不存任何工程数据。
 Windows 上让所有 Agent 共用一份独立的运行副本。直接启动 Cargo 的输出文件时，
 即使没有工具调用，常驻的 stdio 进程也可能让下一次构建报“拒绝访问 (os error 5)”。
-在仓库根目录用 PowerShell 执行：
-
-```powershell
-New-Item -ItemType Directory -Force .mcp-bin | Out-Null
-Copy-Item target/release/nbs-mcp.exe .mcp-bin/nbs-mcp.exe -Force
-(Resolve-Path .mcp-bin/nbs-mcp.exe).Path
-```
-
-把最后输出的绝对路径填入各客户端。日常 `cargo build --release` 仍会构建两个程序。
-需要升级运行副本时，先退出使用它的 MCP 服务，再重复复制并重启服务。
+编译完成后双击仓库根目录的 `update-mcp.bat`，把仓库内 `.mcp-bin/nbs-mcp.exe` 的绝对路径填入各客户端。
+脚本按修改时间选择 `target/debug` 和 `target/release` 中较新的 `nbs-mcp.exe`，时间相同优先 Release。
+以后升级时再次双击即可。内容相同会跳过更新，否则脚本会强制停止所有使用本仓库运行副本的进程，
+中断正在执行的调用。请等任务结束后再更新，必要时在客户端重新连接 MCP。
 旧配置仍占用构建目录时，可先用 `cargo build --release -p nbs-app` 单独构建编辑器。
 
 ## 2. IDE 里填 MCP 配置
@@ -133,7 +127,7 @@ set_notes ok rev=6 cells_changed=1 layers_changed=0 meta_changed=false dirty=tru
 核对「AI 会看到什么口径」不需要编辑器在场：
 
 ```bash
-nbs-mcp --names                        # 46 条工具名
+nbs-mcp --names                        # 47 条工具名
 nbs-mcp --dump-tools set_notes         # 只看一条：说明 + 入参 schema
 nbs-mcp --dump-tools set_notes --json  # 同一条的机器可读版
 ```
@@ -185,6 +179,15 @@ MCP 那一侧的 `isError`：**两层里任何一层答「不」，`isError` 都
 真实大小随数值位数上下浮动，所以额度是「这一趟别撑爆上下文」的闸门，不是精确配额。想先摸底就 `get_snapshot`
 （`total_blocks` / `song_length` / `layer_count`）或 `get_notes` 的 `runs`，别一上来读整首。
 
+### 分页读取和跳转历史
+
+`get_history(offset=0, limit=50)` 按编辑器菜单顺序从新到旧返回记录，包括已撤销且可以重做的操作。默认取 50 条，最多 100 条。只要原有摘要时传 `limit=0`。偏移超出范围会得到空列表。
+
+- `offset` 表示从最新记录开始跳过几条。将 `next_offset` 原样用于下一页，直到它为 `null`。跨页核对 `report.song_session` 和 `report.rev`，改变后重新读取。
+- `entries` 每条包含操作名 `label`、已执行标记 `applied`、当前位置标记 `current` 和操作后的步号 `target`。记录按 1 至 `len` 编号，`cursor=0` 时没有当前条目。栈最多保留 512 步，旧记录淘汰后步号会移动。
+- 调用 `jump_history(target=12, expect_rev=87)` 回到执行完第 12 步的状态。实际使用时从记录取 `target`，从同一份回执取 `report.rev`，并使用相同的 `tab`。传 0 回到最早保留状态，传 `len` 重做到最新状态。越界返回 `bad_argument`，版本不匹配返回 `rev_conflict`。
+- 跳转保留重做分支，之后产生新的编辑才会丢弃该分支。前台跳转会停止播放，后台跳转沿用后台写入开关和版本检查。跳转、撤销和重做的回执只带历史摘要。
+
 ## 7. 闸门：不带就等于不认错
 
 这几个开关默认全是「不」，因为「AI 猜你想要覆盖」和「你想要覆盖」是两件事：
@@ -201,7 +204,7 @@ MCP 那一侧的 `isError`：**两层里任何一层答「不」，`isError` 都
 - `id` 只在标签关闭时失效，重排不影响；`index` 从 0 起算，重排后会指向别的标签。长期持有引用用 `id`，关闭后的引用回 `tab_gone`，不要当 `rev_conflict` 重试。
 - `list_tabs` 返回每首的 `id/index/title/filename/dirty/rev/total_blocks/song_length/layer_count` 与 `active_tab`；`switch_tab` 切标签并停播；`close_tab` 关闭指定标签。`title` 与标签条、窗口标题同源（2026-12-23 起）：文件名主干优先（不带后缀），没落盘退回歌内名字，两样都空写「新文件」（优先级 2026-12-25 翻过一次）；带后缀的完整路径看 `filename`。
 - `get_snapshot/get_notes/get_layers/get_selection/get_history/get_instruments` 接受 `tab`。读后台标签不切歌、不重算音频或特效；后台快照的 `playhead/playing/modal_count` 为 `null`，`active_tab` 与 `tabs` 仍描述真实标签条。
-- 后台**文档级写默认关闭**。设置页「允许修改后台标签」开启后，`set_notes/remove_cells/batch_field/transpose/select/place_selection/layer_*/set_meta/undo/redo` 可带 `tab + expect_rev` 执行；历史与撤销仍走各标签自己的 `Document`，不动当前标签的音频/特效缓存。
+- 后台**文档级写默认关闭**。设置页「允许修改后台标签」开启后，`set_notes/remove_cells/batch_field/transpose/select/place_selection/layer_*/set_meta/undo/redo/jump_history` 可带 `tab + expect_rev` 执行；历史与撤销仍走各标签自己的 `Document`，不动当前标签的音频/特效缓存。
 - 播放、seek、文件、导入导出、任务和 `run_action` 等全局/交互操作打后台标签回 `requires_active_tab`，任何档位都不放开。
 - `close_tab` 遇到脏标签且没带 `discard:true` 时回 `needs_confirm`，不会挂一个无人回答的弹窗；明确丢弃才关闭。
 - `run_action("answer_modal", {"answer":"yes"|"no"|"cancel"})` 支持三态；旧的 `{"yes":true/false}` 仍兼容。它仍受危险动作开关约束。

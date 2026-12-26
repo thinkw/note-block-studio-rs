@@ -659,12 +659,20 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
             if let Some(index) = state.doc.jump_history(target) {
                 state.audio.stop();
                 // 步号是列表里那一行的 1 基序号，和用户看到的对得上。
+                let label = state
+                    .doc
+                    .history
+                    .undo_label()
+                    .unwrap_or(tr("Initial state", "初始状态"));
                 let verb = if target > from {
-                    format!("{} #{}", crate::tr("Advanced to", "前进到"), index + 1)
+                    tr("Advanced to", "前进到")
                 } else {
-                    format!("{} #{}", crate::tr("Rewound to", "回退到"), index + 1)
+                    tr("Rewound to", "回退到")
                 };
-                finish_history_step(state, index, &verb);
+                state.set_message(format!("{verb} #{target}: {label}"));
+                state.reveal_history_step(
+                    state.doc.history.get(index).and_then(|edit| edit.scope()),
+                );
             }
         }
         Command::Copy => {
@@ -691,7 +699,6 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
             state.clipboard = state.doc.clipboard.clone();
             state.clipboard_text = state.doc.clipboard_text.clone();
             ctx.copy_text(state.clipboard_text.clone());
-            state.set_message(tr("Cut", "已剪切"));
         }
         Command::Paste | Command::PasteText(_) => {
             let cell = state.hover_cell.unwrap_or((state.viewport.start_tick, state.viewport.start_layer));
@@ -707,15 +714,10 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
                 state.doc.paste_text(&text, x, y);
                 state.clipboard = state.doc.clipboard.clone();
                 state.clipboard_text = state.doc.clipboard_text.clone();
-                state.set_message(tr("Pasted from clipboard text", "已从剪贴板文本粘贴"));
             } else {
                 state.doc.clipboard = state.clipboard.clone();
                 state.doc.clipboard_text = state.clipboard_text.clone();
                 state.doc.paste(x, y);
-                state.set_message(tr(
-                    "Pasted (floating selection; drag to place)",
-                    "已粘贴（浮动选区，拖拽可定位）",
-                ));
             }
         }
         Command::Delete => {
@@ -729,11 +731,6 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
         Command::InvertSelection => state.doc.select_invert(),
         Command::SelectByInstrument { instrument, invert } => {
             state.doc.select_by_instrument(instrument, invert);
-            state.set_message(if crate::lang() == 1 {
-                format!("已选中 {} 个音符", state.doc.selection.len())
-            } else {
-                format!("Selected {} notes", state.doc.selection.len())
-            });
         }
         Command::PlaceNote { tick, layer } => {
             if state.doc.song.is_locked(layer) {
@@ -882,11 +879,6 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
                 state.doc.selection_remove_rect(x0, y0, x1, y1);
             } else {
                 state.doc.select_rect(x0, y0, x1, y1, copy, additive, false);
-                state.set_message(if crate::lang() == 1 {
-                    format!("已选中 {} 个音符", state.doc.selection.len())
-                } else {
-                    format!("Selected {} notes", state.doc.selection.len())
-                });
             }
         }
         Command::AddLayer => state.doc.append_layer(),
@@ -2030,20 +2022,10 @@ machine that is already built; change the machine or its speed and these chests 
         }
         Command::SelectOutside { lower, higher } => {
             state.doc.select_outside(lower, higher);
-            state.set_message(if crate::lang() == 1 {
-                format!("已选中 {} 个音符", state.doc.selection.len())
-            } else {
-                format!("Selected {} notes", state.doc.selection.len())
-            });
             state.window = None;
         }
         Command::SelectCustom => {
             state.doc.select_custom();
-            state.set_message(if crate::lang() == 1 {
-                format!("已选中 {} 个音符", state.doc.selection.len())
-            } else {
-                format!("Selected {} notes", state.doc.selection.len())
-            });
             state.window = None;
         }
         Command::TransposeToMinecraft => {
@@ -6182,7 +6164,7 @@ mod tests {
         assert_eq!(cells(&state), vec![(60, 3)], "高亮没挂在那一步的格子上");
         assert_eq!(
             state.message.as_ref().map(|(m, _)| m.as_str()),
-            Some("撤销: 放置音符"),
+            Some("撤销: 放置音符 · Harp F#4"),
             "提示报的不是刚撤掉那一步的动作名"
         );
 
@@ -6206,7 +6188,7 @@ mod tests {
         dispatch(&mut two, Command::Undo, &ctx);
         assert_eq!(
             two.message.as_ref().map(|(m, _)| m.as_str()),
-            Some("撤销: 放置音符"),
+            Some("撤销: 放置音符 · Harp F#4"),
             "提示报成了前一步的动作名"
         );
     }
@@ -6241,7 +6223,7 @@ mod tests {
         );
         assert_eq!(
             state.message.as_ref().map(|(m, _)| m.as_str()),
-            Some("重做: 放置音符")
+            Some("重做: 放置音符 · Harp F#4")
         );
     }
 
@@ -6295,8 +6277,8 @@ mod tests {
         assert!(state.doc.song.get(71, 4).is_none());
         assert_eq!(
             msg(&state),
-            "回退到 #2: 放置音符",
-            "提示报的不是最后退掉的那一步"
+            "回退到 #1: 放置音符 · Harp F#4",
+            "提示应显示目标状态"
         );
         assert_eq!(cells(&state), vec![(70, 4)], "定位要落在最后退掉的那一步");
 
@@ -6306,7 +6288,7 @@ mod tests {
             Some(Note::new(0, 45)),
             "往前跳没把音符带回来"
         );
-        assert_eq!(msg(&state), "前进到 #3: 放置音符");
+        assert_eq!(msg(&state), "前进到 #3: 放置音符 · Harp F#4");
         assert_eq!(cells(&state), vec![(71, 4)]);
 
         state.set_message("哨兵");
@@ -6395,7 +6377,7 @@ mod tests {
         assert!(state.modals.is_empty(), "就是当前版本，不用问");
         assert_eq!(state.doc.song.meta.save_version, current);
         assert_eq!(state.window, None, "原版 windowclose = 1");
-        assert!(state.doc.history.can_undo(), "原版 cursong.changed = 1");
+        assert!(!state.doc.history.can_undo(), "确认当前版本没有改变歌曲");
 
         let mut state = state_with(Song::new());
         dispatch(

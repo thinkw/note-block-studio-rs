@@ -496,19 +496,24 @@ fn handle_timeline_input(state: &mut EditorState, input: &InputSnapshot, rect: R
     clamp_section(state);
 
     // ---- 进行中的拖拽：原版 `:1056-1120` 只认「左键还按着没」，鼠标出格也继续跟。
-    if let Some(pos) = input.pointer.filter(|_| matches!(state.interaction.mode, DragMode::DragMarker | DragMode::PressTimeline { .. } | DragMode::DragSectionStart | DragMode::DragSectionEnd)) {
+    if let Some(pos) = input.pointer.filter(|_| matches!(state.interaction.mode, DragMode::DragMarker { .. } | DragMode::PressTimeline { .. } | DragMode::DragSectionStart | DragMode::DragSectionEnd)) {
         let mode = state.interaction.mode.clone();
         let tick = ruler_tick(&state.viewport, pos.x);
         match mode {
-            DragMode::DragMarker => {
+            DragMode::DragMarker { marker_start, pointer_start } => {
                 if input.primary_down {
+                    // 保留按下时的抓取偏移，静止时避免重复定位和跨列试听。
+                    let target = (marker_start + (tick - pointer_start)).max(0.0);
+                    state.interaction.cursor = CursorIcon::ResizeHorizontal;
+                    if target == state.marker() {
+                        return;
+                    }
                     let previous = state.marker().floor();
-                    state.set_marker(tick);
+                    state.set_marker(target);
                     let landing = state.marker().floor();
                     if !state.is_playing() && landing != previous {
                         state.audio.audition_column(&state.doc.song, landing as u32);
                     }
-                    state.interaction.cursor = CursorIcon::ResizeHorizontal;
                 } else {
                     state.interaction.reset();
                 }
@@ -566,7 +571,10 @@ fn handle_timeline_input(state: &mut EditorState, input: &InputSnapshot, rect: R
     }
     // 原版 `:132/141/148`：三个 16px 命中框，播放头优先、区间两端让位（`cursmarker`）。
     let handles = [
-        (marker_x(state), DragMode::DragMarker),
+        (marker_x(state), DragMode::DragMarker {
+            marker_start: state.marker(),
+            pointer_start: ruler_tick(&state.viewport, pos.x),
+        }),
         (
             state.viewport.tick_x(state.section_start),
             DragMode::DragSectionStart,
@@ -890,7 +898,7 @@ fn finish_drag(state: &mut EditorState, input: &InputSnapshot, hover: Option<(i6
             DragMode::MoveSelection { before, .. } => {
                 state.doc.commit_selection_move(before);
             }
-            DragMode::PanView { .. } | DragMode::DragMarker => {}
+            DragMode::PanView { .. } | DragMode::DragMarker { .. } => {}
             DragMode::None => {
                 if let Some(cell) = pressed {
                     if Some(cell) == hover && !secondary {
@@ -3467,6 +3475,26 @@ mod tests {
     }
 
     #[test]
+    fn off_center_grab_holds_position_without_auditioning_the_previous_column() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = ruler_state();
+        st.doc.song.set(4, 0, nbs_core::model::Note::new(0, 45));
+        let (r, g) = (ruler_rect(), grid_rect());
+        for (x, y) in [(155.0, 96.0), (165.0, 12.0)] {
+            st.set_marker(5.0);
+            for press in [true, false, false] {
+                handle_timeline_input(&mut st, &mouse_xy(x, y, press, true, false), r, g);
+                assert_eq!(st.marker(), 5.0);
+            }
+            assert!(st.audio.take_visual_events().is_empty());
+            handle_timeline_input(&mut st, &mouse_xy(x + 2.0, y, false, true, false), r, g);
+            assert_eq!(marker_x(&st), 162.0);
+            handle_timeline_input(&mut st, &mouse_xy(x + 2.0, y, false, false, true), r, g);
+            assert_eq!(marker_x(&st), 162.0);
+        }
+    }
+
+    #[test]
     fn paused_marker_auditions_only_new_landing_columns_in_either_direction() {
         let _prefs = crate::isolate_prefs();
         let mut st = ruler_state();
@@ -3497,15 +3525,15 @@ mod tests {
         let g = grid_rect();
         st.set_marker(5.0);
         handle_timeline_input(&mut st, &mouse(164.0, true, true, false), r, g);
-        assert_eq!(st.interaction.mode, DragMode::DragMarker);
+        assert!(matches!(st.interaction.mode, DragMode::DragMarker { .. }));
         assert_eq!(st.marker(), 5.0, "按下本身不动播放头");
         handle_timeline_input(&mut st, &mouse(430.0, false, true, false), r, g);
-        assert_eq!(st.marker(), 13.4375, "出格也要跟手");
+        assert_eq!(st.marker(), 13.3125, "出格也要跟手");
         assert_eq!(st.interaction.cursor, CursorIcon::ResizeHorizontal);
         assert!(!st.section_exists, "抢到手柄就不该变成拖区间");
         handle_timeline_input(&mut st, &mouse(430.0, false, false, true), r, g);
         assert_eq!(st.interaction.mode, DragMode::None);
-        assert_eq!(st.marker(), 13.4375);
+        assert_eq!(st.marker(), 13.3125);
     }
 
     /// 原版 `:156`：命中框只吃左键，右键落在手柄上照样开区间菜单。
@@ -3553,7 +3581,7 @@ mod tests {
         // 手柄中心 x = tick_x(5) = 160，y = 96 落在网格第 3 行 —— 标尺带之外。
         handle_timeline_input(&mut st, &mouse_xy(160.0, 96.0, true, true, false), r, g);
         assert!(
-            matches!(st.interaction.mode, DragMode::DragMarker),
+            matches!(st.interaction.mode, DragMode::DragMarker { .. }),
             "网格里贴线要抓到手柄：{:?}",
             st.interaction.mode
         );
@@ -3592,11 +3620,11 @@ mod tests {
         let (r, g) = (ruler_rect(), grid_rect());
         st.set_marker(5.0);
         handle_timeline_input(&mut st, &mouse(164.0, true, true, false), r, g);
-        assert!(matches!(st.interaction.mode, DragMode::DragMarker));
+        assert!(matches!(st.interaction.mode, DragMode::DragMarker { .. }));
         // 指针移到网格里：光标保持 cr_size_we，拖拽状态不被覆盖。
         handle_grid_input(&mut st, &mouse_xy(170.0, 96.0, false, true, false), g);
         assert!(
-            matches!(st.interaction.mode, DragMode::DragMarker),
+            matches!(st.interaction.mode, DragMode::DragMarker { .. }),
             "网格输入不得打断拖拽"
         );
         assert_eq!(
@@ -3609,10 +3637,10 @@ mod tests {
             "网格不得把拖拽中的按下当成选音符的起点"
         );
         handle_timeline_input(&mut st, &mouse_xy(210.0, 96.0, false, true, false), r, g);
-        assert_eq!(st.marker(), 6.5625, "210 ÷ 32 = 6.5625");
+        assert_eq!(st.marker(), 6.4375, "保留按下时的 4px 偏移");
         handle_timeline_input(&mut st, &mouse_xy(210.0, 96.0, false, false, true), r, g);
         assert_eq!(st.interaction.mode, DragMode::None);
-        assert_eq!(st.marker(), 6.5625, "松手不回跳");
+        assert_eq!(st.marker(), 6.4375, "松手不回跳");
     }
 
     /// 原版框选（`control_draw.gml:323-341` + `control_input`）：空白格按下只记起点，

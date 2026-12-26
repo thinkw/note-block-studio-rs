@@ -27,6 +27,8 @@ impl CellDelta {
 
 #[derive(Clone, Debug)]
 pub struct LayerDelta {
+    /// Inclusive rows swept, including rows already in the requested state.
+    pub stroke_rows: Option<(u32, u32)>,
     pub before: Vec<Layer>,
     pub after: Vec<Layer>,
 }
@@ -137,6 +139,7 @@ pub struct History {
     /// 已应用的条目数（0..=entries.len()）。
     cursor: usize,
     capacity: usize,
+    revision: u64,
 }
 
 impl Default for History {
@@ -151,7 +154,13 @@ impl History {
             entries: VecDeque::new(),
             cursor: 0,
             capacity: capacity.max(1),
+            revision: 0,
         }
+    }
+
+    /// Advances only for new edits, even when the capped cursor stays at 512.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn len(&self) -> usize {
@@ -209,9 +218,22 @@ impl History {
         if self.can_redo() {
             self.entries.truncate(self.cursor);
         }
+        self.revision += 1;
         self.entries.push_back(edit);
         self.cursor = self.entries.len();
         self.trim();
+    }
+
+    pub(crate) fn describe_stroke(&mut self, label: String, range: (u32, u32)) {
+        if let Some(edit) = self.entries.back_mut() {
+            if edit.label != label {
+                self.revision += 1;
+                edit.label = label;
+            }
+            if let Some(layers) = &mut edit.layers {
+                layers.stroke_rows = Some(range);
+            }
+        }
     }
 
     // 收缩或跨过起点时撤回临时范围，不把拖动的中间位置留在重做栈里。
@@ -236,10 +258,14 @@ impl History {
         if !self.can_redo() {
             if let Some(last) = self.entries.back_mut() {
                 if let (Some(old), Some(new)) = (&mut last.layers, &mut edit.layers) {
+                    self.revision += 1;
+                    last.label = edit.label;
                     old.after = std::mem::take(&mut new.after);
                     return;
                 }
                 if let (Some(old), Some(new)) = (&mut last.selection, &mut edit.selection) {
+                    self.revision += 1;
+                    last.label = edit.label;
                     old.1 = std::mem::take(&mut new.1);
                     last.cells.extend(edit.cells);
                     return;

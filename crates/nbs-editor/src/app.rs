@@ -125,6 +125,9 @@ fn show_detached_notice(state: &mut EditorState, ui: &mut egui::Ui, area: Rect) 
 
 pub fn show(root: &mut egui::Ui, state: &mut EditorState) {
     let ctx = &root.ctx().clone();
+    let session = state.store.active_session();
+    let revision = state.doc.history.revision();
+    let previous_message = state.message.as_ref().map(|m| m.1);
     // 界面语言每帧跟 prefs 对齐；原版 language 只在设置菜单和读档时赋值，
     // 下拉切换后下一帧生效，这里的语义相同。
     crate::set_language(state.prefs.language);
@@ -329,6 +332,14 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState) {
     show_windows(state, ctx);
     flush_all(state, ctx);
     tabbar::drag_shield(state, ctx);
+    if session == state.store.active_session()
+        && revision != state.doc.history.revision()
+        && previous_message == state.message.as_ref().map(|m| m.1)
+    {
+        if let Some(label) = state.doc.history.undo_label().map(str::to_owned) {
+            state.set_message(label);
+        }
+    }
     crate::statusbar::paint_message(state, ctx, status_rect);
     // 原版 `window += w_menu`（show_menu_ext.gml:21）：下拉开着的时候，这一帧全屏的
     // 输入闸门都是抬着的（用户要求 #129：点菜单以外的地方只用来收菜单，

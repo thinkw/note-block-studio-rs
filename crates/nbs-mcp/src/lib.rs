@@ -310,7 +310,7 @@ pub enum ToolList {
 
 /// 把工具面打出来：给人核对「AI 会看到什么口径」，不需要编辑器在场，也不碰 stdio 协议。
 ///
-/// `only` 是给 `--dump-tools <工具>` 用的：全表 46 条、每条带一份 schema，
+/// `only` 是给 `--dump-tools <工具>` 用的：全表 47 条、每条带一份 schema，
 /// 只想看一条时那输出比正文长十倍。名字不在表里返回 `Ok(false)`，让调用方说清
 /// 「这条没有」而不是打一份空表装作成功。
 pub fn dump_tools(
@@ -597,13 +597,24 @@ impl Bridge {
         self.call(Op::GetDiagnostics).await
     }
 
-    /// 撤销栈：当前游标、长度，以及每一步的说明文字。
+    /// 分页读历史（含重做分支），最新在前。用 next_offset 取下一页，null 表示结束。target 是操作后的步号，applied 表示已执行，current 标出当前步。翻页时核对 report.rev。
     #[tool]
     async fn get_history(
         &self,
-        Parameters(a): Parameters<crate::params::TabOnly>,
+        Parameters(a): Parameters<crate::params::HistoryPage>,
     ) -> Result<Json<Reply>, CallToolResult> {
-        self.call_tab(Op::GetHistory, a.tab).await
+        let tab = a.tab;
+        self.call_tab(a.into(), tab).await
+    }
+
+    /// 跳转到指定历史步，保留重做分支。请先用 get_history 取得 target 和 report.rev；0 表示最早保留状态。前台跳转会停播。
+    #[tool]
+    async fn jump_history(
+        &self,
+        Parameters(a): Parameters<crate::params::JumpHistory>,
+    ) -> Result<Json<Reply>, CallToolResult> {
+        let tab = a.tab;
+        self.call_tab(a.into(), tab).await
     }
 
     /// 标签清单：稳定 id、当前位置、标题、脏标记与内容版本；不切标签。
@@ -963,7 +974,7 @@ mod tests {
     #[test]
     fn tool_names_are_unique_and_every_tool_says_something() {
         let tools = Bridge::tool_router().list_all();
-        assert_eq!(tools.len(), 46, "工具面新增三条标签工具后应恰好 46 条");
+        assert_eq!(tools.len(), 47);
         let mut names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
         names.sort();
         let dupes: Vec<String> = names
@@ -1020,6 +1031,10 @@ mod tests {
             serde_json::to_string(&serde_json::to_value(&find(name).input_schema).unwrap()).unwrap()
         };
         // schemars 不读文档注释，这些句子只能来自 #[schemars(description = ...)]。
+        let page = text("get_history");
+        assert!(page.contains("offset") && page.contains("limit") && page.contains("tab"));
+        let jump = text("jump_history");
+        assert!(jump.contains("target") && jump.contains("expect_rev") && jump.contains("tab"));
         let set_notes = text("set_notes");
         assert!(set_notes.contains("一次调用 = 一次撤销"), "{set_notes}");
         assert!(set_notes.contains("tick 列号"), "格子坐标要带口径");
@@ -1043,7 +1058,7 @@ mod tests {
     }
 
     /// 报错文案里那句「形状看 `--dump-tools set_notes`」必须是真能跑的写法：
-    /// 全表 46 条带 schema，为了看一个参数读完整张表，等于没给答案。
+    /// 全表 47 条带 schema，为了看一个参数读完整张表，等于没给答案。
     #[test]
     fn tool_face_dumps_whole_or_one_by_one() {
         let mut all = Vec::new();
