@@ -190,6 +190,39 @@ pub enum VisualEvent {
 /// 防爆队列上限：正常人手写不出一秒几千枚事件乐器，超了就丢弃最旧的副作用。
 const VISUAL_EVENT_CAP: usize = 4096;
 
+fn note_event(song: &Song, tick: u32, layer: u32, note: Note) -> NoteEvent {
+    let (layer_volume, layer_stereo) = song
+        .layers
+        .get(layer as usize)
+        .map(|l| (l.volume, l.stereo))
+        .unwrap_or((100, 100));
+    let kind = event_kind(song, &note);
+    let press = instrument_press(song, note.instrument);
+    NoteEvent {
+        tick,
+        layer,
+        note,
+        layer_volume,
+        layer_stereo,
+        press,
+        kind,
+    }
+}
+
+// Read only the landing column, including edits made while paused.
+pub(crate) fn audition_events(song: &Song, tick: u32) -> Vec<NoteEvent> {
+    let Some(column) = song.column(tick) else { return Vec::new() };
+    let solo = song.any_solo();
+    column.notes.iter().filter_map(|(&layer, &note)| {
+        let ev = note_event(song, tick, layer, note);
+        match ev.kind {
+            EventKind::Stopper(..) => Some(ev),
+            EventKind::Note if !song.layers.get(layer as usize).is_some_and(|l| l.is_locked(solo)) => Some(ev),
+            _ => None,
+        }
+    }).collect()
+}
+
 /// 把整首歌展开成按 tick 排序的事件表（实时与离线共用）。
 /// 锁定/独奏屏蔽的层默认排除，但**事件乐器例外**：原版只有最后的
 /// `play_sound` 被 a 闸住（control_step.gml:249-281），变速/消音分支在链上
@@ -203,24 +236,7 @@ pub fn build_event_table(song: &Song, include_locked: bool) -> Vec<NoteEvent> {
                 || !locked.get(layer as usize).copied().unwrap_or(false)
                 || event_kind(song, &note) != EventKind::Note
         })
-        .map(|(tick, layer, note)| {
-            let (layer_volume, layer_stereo) = song
-                .layers
-                .get(layer as usize)
-                .map(|l| (l.volume, l.stereo))
-                .unwrap_or((100, 100));
-            let kind = event_kind(song, &note);
-            let press = instrument_press(song, note.instrument);
-            NoteEvent {
-                tick,
-                layer,
-                note,
-                layer_volume,
-                layer_stereo,
-                press,
-                kind,
-            }
-        })
+        .map(|(tick, layer, note)| note_event(song, tick, layer, note))
         .collect();
     events.sort_by_key(|e| (e.tick, e.layer));
     events
@@ -366,7 +382,7 @@ impl SharedState {
 
     /// else-if 链的公共尾（control_step.gml:283-296）：改参数 / 消音 / 发声 /
     /// 发视觉事件。`trigger` 与落点列派发都走这里，语义只此一份。
-    fn apply_event(&mut self, ev: &NoteEvent) {
+    pub(crate) fn apply_event(&mut self, ev: &NoteEvent) {
         self.mixer.max_voices = self.params.max_voices;
         self.mixer.master = self.params.master;
         self.mixer.mono = self.params.mono;
@@ -619,6 +635,28 @@ impl Default for TransportClock {
 }
 
 impl TransportClock {
+    /// Remaining sample fraction for song voices, in zero-based canvas coordinates.
+    pub fn sounding_notes(&self, out: &mut Vec<(u32, u32, f32)>) {
+        out.clear();
+        let Some(shared) = &self.shared else { return };
+        let state = shared.lock();
+        if !state.audio_active {
+            return;
+        }
+        for v in &state.mixer.voices {
+            if !v.alive || v.layer == 0 || v.tick < 0 || (v.gain_l == 0.0 && v.gain_r == 0.0) {
+                continue;
+            }
+            let Some(sample) = state.bank.resolve(v.source) else { continue };
+            let end = sample.len().saturating_sub(1) as f64;
+            if v.pos < end {
+                // Keep a repaint pending during the mixer's short onset delay.
+                let level = if v.pos == 0.0 { 0.0 } else { (1.0 - v.pos / end) as f32 };
+                out.push((v.tick as u32, v.layer - 1, level));
+            }
+        }
+    }
+
     pub fn with_shared(shared: Shared) -> Self {
         let mut s = Self::default();
         s.shared = Some(shared);
@@ -1092,6 +1130,50 @@ mod tests {
         );
         // include_locked 时全部保留
         assert_eq!(build_event_table(&song, true).len(), 2);
+    }
+
+    #[test]
+    fn paused_chord_glow_tracks_pitch_and_stopper() {
+        let mut bank = SoundBank::empty();
+        bank.samples.push(crate::samples::Sample {
+            pcm: vec![0.5; 401],
+            base_key: 45,
+            name: "test".into(),
+        });
+        let shared = make_shared(bank, crate::samples::SAMPLE_RATE);
+        let clock = TransportClock::with_shared(shared.clone());
+        let mut song = Song::new();
+        song.set(4, 0, Note::new(0, 45));
+        song.set(4, 1, Note::new(0, 57));
+        song.set(4, 2, Note::new(0, 45));
+        song.recalculate();
+        song.layers.resize(3, Default::default());
+        song.layers[2].lock = nbs_core::model::LockMode::Locked;
+        {
+            let mut st = shared.lock();
+            st.audio_active = true;
+            st.mixer.jitter_ms = 0.0;
+            for ev in audition_events(&song, 4) {
+                st.apply_event(&ev);
+            }
+            assert!(!st.params.playing);
+        }
+        let mut notes = Vec::new();
+        clock.sounding_notes(&mut notes);
+        assert_eq!(notes, [(4, 0, 0.0), (4, 1, 0.0)]);
+        for _ in 0..100 {
+            shared.lock().render_frame();
+        }
+        clock.sounding_notes(&mut notes);
+        assert_eq!(notes, [(4, 0, 0.75), (4, 1, 0.5)]);
+        for _ in 0..100 {
+            shared.lock().render_frame();
+        }
+        clock.sounding_notes(&mut notes);
+        assert_eq!(notes, [(4, 0, 0.5)]);
+        shared.lock().mixer.stop_range(1, 1);
+        clock.sounding_notes(&mut notes);
+        assert!(notes.is_empty());
     }
 
     /// 端到端：播放跨过消音器列后，区间内更早发声的 voice 被掐，

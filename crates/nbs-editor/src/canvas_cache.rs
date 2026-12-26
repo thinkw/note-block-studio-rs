@@ -59,6 +59,8 @@ impl Style {
 
 #[derive(Default)]
 pub(crate) struct CanvasCache {
+    voices: Vec<(u32, u32, f32)>,
+    glow: HashMap<(u32, u32), f32>,
     tiles: HashMap<(u32, u32), Tile>,
     frame: u64,
     style: Option<Style>,
@@ -205,6 +207,27 @@ impl CanvasCache {
         stable
     }
 
+    // Opaque textures and aggregated overview runs cannot brighten via alpha.
+    pub(super) fn draw_glow(&self, state: &EditorState, p: &Painter) {
+        if self.glow.is_empty() || !self.is_overview() && !state.flags.fade {
+            return;
+        }
+        let vp = &state.viewport;
+        let pixel = 1.0 / p.ctx().pixels_per_point();
+        let size = vp.cell_size().max(Vec2::splat(pixel));
+        let mut mesh = Mesh::default();
+        for (&(t, l), &level) in &self.glow {
+            let pos = pos2(vp.tick_x(t as i64), vp.layer_y(l as i64));
+            let rect = Rect::from_min_size(pos, size);
+            if p.clip_rect().intersects(rect) {
+                mesh.add_colored_rect(rect, egui::Color32::from_white_alpha((90.0 * level) as u8));
+            }
+        }
+        if !mesh.vertices.is_empty() {
+            p.add(mesh);
+        }
+    }
+
     pub(super) fn draw(
         &mut self,
         state: &EditorState,
@@ -217,6 +240,17 @@ impl CanvasCache {
         let ppi = p.ctx().pixels_per_point();
         let style = Style::new(state, ppi);
         let stable = self.prepare(state, style);
+        state.audio.clock().sounding_notes(&mut self.voices);
+        self.glow.clear();
+        for &(t, l, remaining) in &self.voices {
+            if song.get(t, l).is_some() {
+                let level = self.glow.entry((t, l)).or_default();
+                *level = level.max(remaining);
+            }
+        }
+        if !self.glow.is_empty() {
+            p.ctx().request_repaint();
+        }
         let mut bytes: usize = self
             .tiles
             .values()
@@ -283,8 +317,17 @@ impl CanvasCache {
                         let (t, l) = (t as i64, l as i64);
                         let selected = active.selected(t, l);
                         let mut a = opacity(style.opaque, note.velocity);
-                        if !style.opaque && (selected || active.hover == Some((t, l))) {
-                            a += 0.5;
+                        let glow = if style.opaque || self.glow.is_empty() {
+                            0.0
+                        } else {
+                            self.glow.get(&(t as u32, l as u32)).copied().unwrap_or_default()
+                        };
+                        if !style.opaque && (selected || active.hover == Some((t, l)) || glow > 0.0) {
+                            if selected || active.hover == Some((t, l)) {
+                                a += 0.5;
+                            } else {
+                                a += (1.0 - a).min(0.5) * glow;
+                            }
                             let n = 4 * slices.parts;
                             for vertex in &mut mesh.vertices[i * n..(i + 1) * n] {
                                 vertex.color = alpha_tint(a);

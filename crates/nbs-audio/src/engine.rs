@@ -88,6 +88,19 @@ pub trait AudioEngine {
     }
     fn bank(&self) -> Arc<SoundBank>;
     fn sample_status(&self) -> String;
+    /// 暂停拖动播放头时，只试听落点列。
+    fn audition_column(&mut self, song: &Song, tick: u32) {
+        if let Some(shared) = &self.clock().shared {
+            let events = crate::scheduler::audition_events(song, tick);
+            let mut state = shared.lock();
+            if state.audio_active && !state.params.playing {
+                for event in &events {
+                    state.apply_event(event);
+                }
+            }
+        }
+    }
+
     /// 取走改界面的事件乐器副作用（彩虹 / 改色 / 存档弹窗 / 背景强调）。
     /// 没有调度器的实现永远为空。
     fn take_visual_events(&mut self) -> Vec<VisualEvent> {
@@ -994,6 +1007,15 @@ impl AudioEngine for SilentEngine {
     }
     fn sample_status(&self) -> String {
         nbs_core::tr("No samples loaded", "未加载采样").into()
+    }
+    fn audition_column(&mut self, song: &Song, tick: u32) {
+        if !self.clock.is_playing() {
+            for ev in crate::scheduler::audition_events(song, tick) {
+                if ev.press && ev.kind == crate::scheduler::EventKind::Note {
+                    self.visual.push(VisualEvent::KeyPlayed(ev.note.key));
+                }
+            }
+        }
     }
     fn take_visual_events(&mut self) -> Vec<VisualEvent> {
         std::mem::take(&mut self.visual)

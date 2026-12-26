@@ -38,6 +38,7 @@ pub struct Voice {
     /// 发声来源的层号（1 基，0 = 预览/节拍器等无层来源）。
     /// 消音器按它掐 voice（原版 `remove_emitters_all` 的 `soundlayer`）。
     pub layer: u32,
+    pub tick: i64,
     /// 起始静音长度（输出采样）。见 [`Mixer::jitter_ms`]。
     pub pre: f64,
 }
@@ -318,6 +319,7 @@ impl Mixer {
             alive: true,
             serial: self.serial,
             layer,
+            tick,
             pre: Self::jitter_delay(tick, self.jitter_ms, self.output_rate),
         });
     }

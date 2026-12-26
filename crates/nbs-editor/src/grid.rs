@@ -502,7 +502,12 @@ fn handle_timeline_input(state: &mut EditorState, input: &InputSnapshot, rect: R
         match mode {
             DragMode::DragMarker => {
                 if input.primary_down {
+                    let previous = state.marker().floor();
                     state.set_marker(tick);
+                    let landing = state.marker().floor();
+                    if !state.is_playing() && landing != previous {
+                        state.audio.audition_column(&state.doc.song, landing as u32);
+                    }
                     state.interaction.cursor = CursorIcon::ResizeHorizontal;
                 } else {
                     state.interaction.reset();
@@ -1931,6 +1936,7 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
     if overview {
         blocks.paint(&p, ppi);
     }
+    state.canvas_cache.draw_glow(state, &p);
     state.interaction.visible_notes = visible_count + sel.len();
 
     // 原版 `control_draw.gml:903-922`：拖框时画半透明矩形——左键加选=蓝
@@ -3458,6 +3464,27 @@ mod tests {
         handle_timeline_input(&mut st, &mouse(964.0, false, false, true), r, g);
         assert_eq!(st.section_end, 10, "夹进 enda + totalcols");
         assert!(st.section_exists);
+    }
+
+    #[test]
+    fn paused_marker_auditions_only_new_landing_columns_in_either_direction() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = ruler_state();
+        for (tick, key) in [(1, 45), (2, 46), (3, 47)] {
+            st.doc.song.set(tick, 0, nbs_core::model::Note::new(0, key));
+        }
+        st.set_marker(1.0);
+        for (x, press, expected) in [
+            (32.0, true, None),
+            (100.0, false, Some(47)),
+            (115.0, false, None),
+            (35.0, false, Some(45)),
+        ] {
+            handle_timeline_input(&mut st, &mouse(x, press, true, false), ruler_rect(), grid_rect());
+            let events = st.audio.take_visual_events();
+            assert_eq!(events, expected.map(nbs_audio::VisualEvent::KeyPlayed).into_iter().collect::<Vec<_>>());
+            assert!(!st.is_playing());
+        }
     }
 
     /// 原版 `:132-151`：播放头手柄的 16px 命中框优先，按在上面不会落到「按下记列」；
