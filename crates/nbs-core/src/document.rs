@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::history::{CellDelta, Edit, History, LayerDelta, MetaDelta};
 use crate::model::{
-    short_to_panning_velocity, Layer, Note, Song, SongMeta, FIRST_CUSTOM_INDEX, MC_KEY_MAX,
+    short_to_panning_velocity, Layer, LockMode, Note, Song, SongMeta, FIRST_CUSTOM_INDEX, MC_KEY_MAX,
     MC_KEY_MIN,
 };
 use crate::selection::{collect_rect, Selection, SelectionNote, SelectionSnapshot};
@@ -89,6 +89,10 @@ impl<'a> Tx<'a> {
     }
 
     pub fn commit(self) {
+        self.finish(false);
+    }
+
+    fn finish(self, extend_stroke: bool) {
         let cells: Vec<CellDelta> = self
             .before
             .iter()
@@ -123,7 +127,147 @@ impl<'a> Tx<'a> {
         if !edit.is_empty() {
             self.doc.song.rev += 1;
         }
-        self.doc.history.push(edit);
+        if extend_stroke {
+            self.doc.history.extend_layer_stroke(edit);
+        } else {
+            self.doc.history.push(edit);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum LayerButton {
+    Mute,
+    Solo,
+    Select,
+}
+
+/// 按下的行固定为起点，当前指针所在行是范围终点。
+pub struct LayerStroke {
+    button: LayerButton,
+    enable: bool,
+    anchor: u32,
+    end: u32,
+    dirty_before: bool,
+    rev: u64,
+    started: bool,
+}
+
+impl LayerStroke {
+    pub fn start(doc: &mut Document, row: u32, button: LayerButton) -> Option<Self> {
+        let layer = doc.song.layers.get(row as usize)?;
+        let enable = match button {
+            LayerButton::Mute => layer.lock != LockMode::Locked,
+            LayerButton::Solo => layer.lock != LockMode::Solo,
+            LayerButton::Select => {
+                // 只有整行都已选中才取消，部分选中时补齐整行。
+                !doc.selection
+                    .notes
+                    .iter()
+                    .any(|n| doc.selection.y + n.dy as i64 == row as i64)
+                    || doc
+                        .song
+                        .columns
+                        .values()
+                        .any(|col| col.notes.contains_key(&row))
+            }
+        };
+        let mut stroke = Self {
+            button,
+            enable,
+            anchor: row,
+            end: row,
+            dirty_before: doc.song.dirty,
+            rev: doc.song.rev,
+            started: false,
+        };
+        stroke.apply(doc, row, row);
+        Some(stroke)
+    }
+
+    pub fn sweep(&mut self, doc: &mut Document, row: u32) -> bool {
+        // 切换文档、撤销或其他编辑不能并入上一笔。
+        if doc.song.rev != self.rev || row >= doc.song.layer_count() {
+            return false;
+        }
+        if row == self.end {
+            return true;
+        }
+        if row < self.end && self.end <= self.anchor {
+            self.apply(doc, row, self.end - 1);
+        } else if row > self.end && self.end >= self.anchor {
+            self.apply(doc, self.end + 1, row);
+        } else {
+            // 从拖动前的快照重算，保留范围外原有的独奏、静音和部分选区。
+            if self.started {
+                if !doc.history.retract_layer_stroke(&mut doc.song, &mut doc.selection) {
+                    return false;
+                }
+                doc.song.dirty = self.dirty_before;
+                self.rev = doc.song.rev;
+                self.started = false;
+            }
+            self.apply(doc, row.min(self.anchor), row.max(self.anchor));
+        }
+        self.end = row;
+        true
+    }
+
+    fn apply(&mut self, doc: &mut Document, lo: u32, hi: u32) {
+        match self.button {
+            LayerButton::Mute | LayerButton::Solo => {
+                let mode = match self.button {
+                    LayerButton::Mute => LockMode::Locked,
+                    _ => LockMode::Solo,
+                };
+                let mut tx = doc.begin(crate::tr("Modify layer", "修改图层"));
+                tx.track_layers();
+                let mut changed = false;
+                for layer in &mut tx.song().layers[lo as usize..=hi as usize] {
+                    if (layer.lock == mode) != self.enable {
+                        layer.lock = if self.enable { mode } else { LockMode::Normal };
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return;
+                }
+                tx.song().dirty = true;
+                tx.finish(self.started);
+            }
+            LayerButton::Select => {
+                let mut tx = doc.begin(if self.enable {
+                    crate::tr("Marquee select", "框选")
+                } else {
+                    crate::tr("Compress selection", "减少选区")
+                });
+                tx.track_selection();
+                if self.enable {
+                    let end = tx.read_song().enda;
+                    let notes = collect_rect(tx.read_song(), 0, lo, end, hi, false);
+                    if notes.is_empty() {
+                        return;
+                    }
+                    tx.watch_notes(&notes);
+                    for &(t, l, _) in &notes {
+                        tx.song().remove(t, l);
+                    }
+                    tx.selection().merge_absolute(&notes);
+                } else {
+                    let notes = tx.selection().remove_rect(0, lo, u32::MAX, hi);
+                    if notes.is_empty() {
+                        return;
+                    }
+                    tx.watch_notes(&notes);
+                    for (t, l, n) in notes {
+                        tx.song().set(t, l, n);
+                    }
+                }
+                tx.finish(self.started);
+            }
+        }
+        self.rev = doc.song.rev;
+        self.started = true;
     }
 }
 

@@ -622,7 +622,7 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
     state.hover_cell = pointer_cell.map(|(t, l)| (t, l));
     let hover = pointer_cell.map(|(t, l)| (t as i64, l as i64));
 
-    let blocked = canvas_blocked(state);
+    let blocked = canvas_blocked(state) || state.layer_stroke.is_some();
     let interactive = hover.is_some() && !blocked;
     let pointer_in_grid = input.pointer.is_some_and(|p| rect.contains(p));
 

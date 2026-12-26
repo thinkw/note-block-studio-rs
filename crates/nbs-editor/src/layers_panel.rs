@@ -18,6 +18,7 @@ use egui::{
     pos2, vec2, Align, Align2, Color32, CursorIcon, Id, Key, Layout, PointerButton, Pos2, Rect,
     Sense, TextEdit, Ui, UiBuilder,
 };
+use nbs_core::document::{LayerButton, LayerStroke};
 use nbs_core::model::{Layer, LockMode, PAN_CENTER};
 
 use crate::commands::Command;
@@ -38,7 +39,7 @@ const X1: f32 = 4.0;
 const ROW_LIFT: f32 = 1.0;
 
 /// 原版功能按钮：18px 一档，图标本体 16px（`spr_layericons` 帧宽）。
-const BTN_PITCH: f32 = 18.0;
+pub(crate) const BTN_PITCH: f32 = 18.0;
 const BTN_SIZE: f32 = 16.0;
 /// 7 个按钮占的总宽：`x1 + 126` 到末按钮右沿 `x1 + 250`。
 const CLUSTER_W: f32 = BTN_PITCH * 6.0 + BTN_SIZE;
@@ -278,6 +279,150 @@ fn panel_resize_handle(state: &mut EditorState, ui: &mut Ui) {
         ));
 }
 
+// 仅在显式设置 NBS_LAYER_LOG 的诊断进程中记录图层手势，不记录歌曲或键盘内容。
+fn layer_log(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let file = LOG.get_or_init(|| {
+        let path = std::env::var_os("NBS_LAYER_LOG")?;
+        std::fs::OpenOptions::new().append(true).create(true).open(path).ok().map(std::sync::Mutex::new)
+    });
+    if let Some(file) = file {
+        if let Ok(mut file) = file.lock() {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+            let _ = writeln!(file, "{ms} {args}");
+        }
+    }
+}
+
+fn stroke_allowed(state: &EditorState, ui: &Ui) -> bool {
+    !crate::grid::canvas_blocked(state)
+        && state.modals.is_empty()
+        && state.tab_menu.is_none()
+        && ui.input(|i| i.focused && !i.key_pressed(Key::Escape))
+}
+
+fn sweep_rows(
+    state: &mut EditorState,
+    ui: &Ui,
+    top: f32,
+    cell: f32,
+    rows: u32,
+    hit: impl Fn(Pos2, u32, f32) -> Option<LayerButton>,
+) {
+    let mut stroke = state.layer_stroke.take();
+    if !stroke_allowed(state, ui) {
+        if stroke.is_some() || ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| ui.max_rect().contains(p))) {
+            layer_log(format_args!("blocked active={} focus={} canvas={} modal={} tab_menu={}",
+                stroke.is_some(), ui.input(|i| i.focused), crate::grid::canvas_blocked(state),
+                !state.modals.is_empty(), state.tab_menu.is_some()));
+        }
+        return;
+    }
+    let height = rows as f32 * cell;
+    let count = state.doc.song.layer_count();
+    let rev = state.doc.song.rev;
+    let row_at = |y: f32, view: f64| {
+        let offset = (y - top).clamp(0.0, height - 0.01);
+        (view + (offset / cell) as f64) as u32
+    };
+    // 按事件顺序处理，按下坐标和松开坐标都不能用帧末悬停位置代替。
+    let events = ui.input(|i| {
+        i.raw
+            .events
+            .iter()
+            .filter_map(|event| match *event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    ..
+                } => Some((pos, Some(pressed))),
+                egui::Event::PointerMoved(pos) => Some((pos, None)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    let view = state.viewport.view_layer();
+    for (pos, button) in events {
+        let row = row_at(pos.y, view);
+        if button == Some(true) {
+            stroke = None;
+            if ui.max_rect().contains(pos) {
+                layer_log(format_args!("press {pos:?} row={} top={top} cell={cell} view={view} count={count} clip={} panel={}",
+                    row + 1, ui.clip_rect().contains(pos), ui.ctx().layer_id_at(pos) == Some(ui.layer_id())));
+            }
+            if pos.y >= top
+                && pos.y < top + height
+                && ui.clip_rect().contains(pos)
+                && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+            {
+                let center = top + ((row as f64 - view) as f32 + 0.5) * cell;
+                if let Some(kind) = hit(pos, row, center) {
+                    let tool = match kind {
+                        LayerButton::Mute => "mute",
+                        LayerButton::Solo => "solo",
+                        LayerButton::Select => "select",
+                    };
+                    stroke = LayerStroke::start(&mut state.doc, row, kind);
+                    layer_log(format_args!("start {tool} row={} active={} lock={:?} selected={} rev={}",
+                        row + 1, stroke.is_some(), state.doc.song.layers.get(row as usize).map(|l| l.lock),
+                        state.doc.selection.len(), state.doc.song.rev));
+                } else if ui.max_rect().contains(pos) {
+                    layer_log(format_args!("miss row={} dy={:.2}", row + 1, pos.y - center));
+                }
+            }
+        } else if let Some(active) = &mut stroke {
+            let before = state.doc.song.rev;
+            let ok = active.sweep(&mut state.doc, row.min(count.saturating_sub(1)));
+            if !ok || button == Some(false) || before != state.doc.song.rev {
+                layer_log(format_args!("{} row={} ok={ok} rev={}", if button.is_some() { "release" } else { "move" }, row + 1, state.doc.song.rev));
+            }
+            if !ok || button == Some(false) {
+                stroke = None;
+            }
+        }
+    }
+    // 指针停在边缘时没有移动事件，仍需随滚动更新终点。
+    if let Some(mut active) = stroke {
+        let (pos, down, dragging, dt) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_down(),
+                i.pointer.is_decidedly_dragging(),
+                i.stable_dt,
+            )
+        });
+        if let Some(pos) = pos.filter(|_| down) {
+            let edge = (cell * 0.4).min(16.0);
+            let step = (dt.min(0.05) * 12.0) as f64;
+            let limit = count.saturating_sub(rows) as f64;
+            let next = if dragging && pos.y < top + edge {
+                (view - step).max(0.0)
+            } else if dragging && pos.y > top + height - edge {
+                (view + step).min(limit.max(view))
+            } else {
+                view
+            };
+            if next != view {
+                state.viewport.set_view_layer(next);
+                ui.ctx().request_repaint();
+            }
+            let row = row_at(pos.y, state.viewport.view_layer());
+            if active.sweep(&mut state.doc, row.min(count.saturating_sub(1))) {
+                state.layer_stroke = Some(active);
+            } else {
+                layer_log(format_args!("stop revision changed rev={}", state.doc.song.rev));
+            }
+        } else {
+            layer_log(format_args!("stop down={down} pointer={}", pos.is_some()));
+        }
+    }
+    if rev != state.doc.song.rev {
+        ui.ctx().request_repaint();
+    }
+}
+
 pub fn show_layers_panel(state: &mut EditorState, ui: &mut Ui) {
     let th = state.theme.clone();
     let area = ui.max_rect();
@@ -301,10 +446,7 @@ pub fn show_layers_panel(state: &mut EditorState, ui: &mut Ui) {
 
     header(state, ui, &bank, &th, start, band, area.width());
 
-    let l0 = {
-        let (_, _, a, _) = state.viewport.visible_range();
-        a
-    };
+    let l0 = state.viewport.start_layer;
     // 原版 `totalrows = floor((rh - rhval) / 32)`：只画整行，宏条占掉最后那点余量。
     // 网格那边用同一条公式（`grid.rs` 里的 `split`），两边画行数、宏条位置才对得上。
     // 行数只按本面板的区域算，不取 `viewport.rows()`：侧栏比网格先画，
@@ -315,6 +457,7 @@ pub fn show_layers_panel(state: &mut EditorState, ui: &mut Ui) {
         .max(1);
     // 过小时只保留稀疏的层号，避免给每个亚像素行创建全套按钮。
     if cell * ui.ctx().pixels_per_point() < 8.0 {
+        state.layer_stroke = None;
         let stride = ((20.0 / cell).ceil().max(1.0) as u32).next_power_of_two();
         let first = l0.next_multiple_of(stride);
         let end = (l0 + rows).min(state.doc.song.layer_count());
@@ -327,6 +470,28 @@ pub fn show_layers_panel(state: &mut EditorState, ui: &mut Ui) {
         }
         panel_resize_handle(state, ui);
         return;
+    }
+    let top = rows_start.y - ROW_LIFT * u;
+    let size = BTN_SIZE * glyph_scale(cell);
+    let radius = ui.style().interaction.interact_radius;
+    sweep_rows(state, ui, top, cell, rows, |pos, _, center| {
+        [LayerButton::Mute, LayerButton::Solo, LayerButton::Select]
+            .into_iter()
+            .enumerate()
+            .find_map(|(n, button)| {
+                let x = start.x + layout.buttons_x() + n as f32 * BTN_PITCH;
+                let at = pos2(x, center - size * 0.5);
+                let rect = crate::icons::layer_hit_rect(at, size, cell, BTN_PITCH, radius);
+                rect.contains(pos).then_some(button)
+            })
+    });
+    let l0 = state.viewport.start_layer;
+    let mut selected = vec![false; rows as usize + 1];
+    for note in &state.doc.selection.notes {
+        let relative = state.doc.selection.y + note.dy as i64 - l0 as i64;
+        if let Some(mark) = selected.get_mut(relative as usize) {
+            *mark = true;
+        }
     }
     let layers = state.doc.song.layers.clone();
     let idle = state.window.is_none() && state.context_menu.is_none();
@@ -361,6 +526,7 @@ pub fn show_layers_panel(state: &mut EditorState, ui: &mut Ui) {
             idle,
             shift,
             &layout,
+            selected[(idx - l0) as usize],
             exists,
         );
     }
@@ -988,8 +1154,10 @@ fn reference_row(
             config.option == 0,
             th,
             gs,
+            cell,
             state.canvas_hires,
         )
+        && state.layer_stroke.is_none()
     {
         state.emit(Command::SetReferenceMode(if config.option == 0 {
             2
@@ -1007,8 +1175,10 @@ fn reference_row(
             config.option == 1,
             th,
             gs,
+            cell,
             state.canvas_hires,
         )
+        && state.layer_stroke.is_none()
     {
         state.emit(Command::SetReferenceMode(if config.option == 1 {
             2
@@ -1026,8 +1196,10 @@ fn reference_row(
             false,
             th,
             gs,
+            cell,
             state.canvas_hires,
         )
+        && state.layer_stroke.is_none()
     {
         state.emit(Command::RemoveReferenceAudio);
     }
@@ -1052,6 +1224,7 @@ fn row(
     idle: bool,
     shift: bool,
     layout: &PanelLayout,
+    selected: bool,
     exists: bool,
 ) {
     let ox = at.x;
@@ -1356,53 +1529,49 @@ fn row(
     // 原版在空白行上同样画全 7 个图标，点了却没有图层可改；只有「新建层」在空白行仍有意义。
     // 纵向在行内居中：100% 缩放时 (32 - 16) / 2 = 8，正是原版的 `y1 + 8`。
     let by = y1 + (cell - BTN_SIZE * gs) * 0.5;
-    if exists
-        && idle
-        && bank.layer_button(
-            ui,
-            pos2(bx(126.0), by),
-            layer_icon::LOCK,
-            idx,
-            tr("Lock this layer", "静音本层\n（拖拽可批量操作）"),
-            layer.lock == LockMode::Locked,
-            th,
-            gs,
-            state.canvas_hires,
-        )
-    {
-        let next = if layer.lock == LockMode::Locked {
-            LockMode::Normal
-        } else {
-            LockMode::Locked
-        };
-        state.emit(Command::SetLayerLock(idx, next));
-    }
-    if exists
-        && idle
-        && bank.layer_button(
-            ui,
-            pos2(bx(144.0), by),
-            layer_icon::SOLO,
-            idx,
-            tr("Solo this layer", "独奏本层\n（拖拽可批量操作）"),
-            layer.lock == LockMode::Solo,
-            th,
-            gs,
-            state.canvas_hires,
-        )
-    {
-        let next = if layer.lock == LockMode::Solo {
-            LockMode::Normal
-        } else {
-            LockMode::Solo
-        };
-        state.emit(Command::SetLayerLock(idx, next));
-    }
-    if exists && idle && bank.layer_button(ui, pos2(bx(162.0), by), layer_icon::SELECT, idx, tr(
-        "Select all note blocks in this layer\n(Click and drag to select multiple; click again to deselect)",
-        "选择本层所有方块\n（拖拽可批量选择，再次点选取消选择）",
-    ), false, th, gs, state.canvas_hires) {
-        state.emit(Command::SelectLayer(idx));
+    if exists && idle {
+        for (x, icon, tip, pressed) in [
+            (
+                126.0,
+                layer_icon::LOCK,
+                tr(
+                    "Mute layer · Drag across layers",
+                    "静音本层（拖拽可批量操作）",
+                ),
+                layer.lock == LockMode::Locked,
+            ),
+            (
+                144.0,
+                layer_icon::SOLO,
+                tr(
+                    "Solo layer · Drag across layers",
+                    "独奏本层（拖拽可批量操作）",
+                ),
+                layer.lock == LockMode::Solo,
+            ),
+            (
+                162.0,
+                layer_icon::SELECT,
+                tr(
+                    "Select layer · Drag across layers",
+                    "选择本层所有方块（拖拽可批量选择，再次点选取消选择）",
+                ),
+                selected,
+            ),
+        ] {
+            bank.layer_button(
+                ui,
+                pos2(bx(x), by),
+                icon,
+                idx,
+                tip,
+                pressed,
+                th,
+                gs,
+                cell,
+                state.canvas_hires,
+            );
+        }
     }
     if idle
         && bank.layer_button(
@@ -1417,8 +1586,10 @@ fn row(
             false,
             th,
             gs,
+            cell,
             state.canvas_hires,
         )
+        && state.layer_stroke.is_none()
     {
         state.emit(Command::InsertLayer(idx));
     }
@@ -1436,8 +1607,10 @@ fn row(
             false,
             th,
             gs,
+            cell,
             state.canvas_hires,
         )
+        && state.layer_stroke.is_none()
     {
         state.emit(Command::RemoveLayer(idx));
     }
@@ -1457,8 +1630,10 @@ fn row(
             false,
             th,
             gs,
+            cell,
             state.canvas_hires,
         )
+        && state.layer_stroke.is_none()
     {
         state.emit(Command::MoveLayerUp(idx));
     }
@@ -1478,8 +1653,10 @@ fn row(
             false,
             th,
             gs,
+            cell,
             state.canvas_hires,
         )
+        && state.layer_stroke.is_none()
     {
         state.emit(Command::MoveLayerDown(idx));
     }
@@ -1787,7 +1964,11 @@ fn show_layers_text(state: &mut EditorState, ui: &mut Ui) {
     let layers = state.doc.song.layers.clone();
     let show_vol = state.prefs.show_layer_volumes;
     let mono = state.prefs.mono;
-    for (i, layer) in layers.iter().enumerate() {
+    let top = ui.cursor().top();
+    let mut targets = Vec::new();
+    let mut pitch = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    let first = state.viewport.start_layer as usize;
+    for (i, layer) in layers.iter().enumerate().skip(first) {
         let idx = i as u32;
         ui.horizontal(|ui| {
             let mut name = layer.name.clone();
@@ -1802,30 +1983,18 @@ fn show_layers_text(state: &mut EditorState, ui: &mut Ui) {
             if re.lost_focus() && name != layer.name {
                 state.emit(Command::RenameLayer(idx, name));
             }
-            if ui
-                .selectable_label(layer.lock == LockMode::Locked, tr("Mute", "静音"))
-                .clicked()
-            {
-                let next = if layer.lock == LockMode::Locked {
-                    LockMode::Normal
-                } else {
-                    LockMode::Locked
-                };
-                state.emit(Command::SetLayerLock(idx, next));
-            }
-            if ui
-                .selectable_label(layer.lock == LockMode::Solo, tr("Solo", "独奏"))
-                .clicked()
-            {
-                let next = if layer.lock == LockMode::Solo {
-                    LockMode::Normal
-                } else {
-                    LockMode::Solo
-                };
-                state.emit(Command::SetLayerLock(idx, next));
-            }
-            if ui.button(tr("Select", "选层")).clicked() {
-                state.emit(Command::SelectLayer(idx));
+            for (button, response) in [
+                (
+                    LayerButton::Mute,
+                    ui.selectable_label(layer.lock == LockMode::Locked, tr("Mute", "静音")),
+                ),
+                (
+                    LayerButton::Solo,
+                    ui.selectable_label(layer.lock == LockMode::Solo, tr("Solo", "独奏")),
+                ),
+                (LayerButton::Select, ui.button(tr("Select", "选层"))),
+            ] {
+                targets.push((idx, button, response.rect));
             }
             if ui.button(tr("Add", "加层")).clicked() {
                 state.emit(Command::InsertLayer(idx));
@@ -1846,7 +2015,16 @@ fn show_layers_text(state: &mut EditorState, ui: &mut Ui) {
                 text_drag_value(state, ui, idx, true, layer.stereo, 200);
             }
         });
+        if i == first {
+            pitch = (ui.cursor().top() - top).max(1.0);
+        }
     }
+    let rows = ((ui.clip_rect().bottom() - top) / pitch).floor().max(1.0) as u32;
+    sweep_rows(state, ui, top + state.viewport.sub_layer * pitch, pitch, rows, |pos, row, _| {
+        targets.iter().find_map(|&(idx, button, rect)| {
+            (idx == row && rect.contains(pos)).then_some(button)
+        })
+    });
     if !state.fullscreen {
         ui.horizontal(|ui| {
             if ui.button(tr("Reference", "参考音频")).clicked() {

@@ -5539,6 +5539,229 @@ mod gui_window_tests {
         }
     }
 
+    #[test]
+    fn layer_stroke_press_near_icon_edge_matches_button_capture() {
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = EditorState::for_test();
+        st.theme.apply(&ctx);
+        st.window = None;
+        st.doc.song.layers.resize(6, Default::default());
+        frame(&mut st, &ctx);
+        frame(&mut st, &ctx);
+        let pos = egui::pos2(138.0, st.viewport.origin.y + 26.0);
+        let mut input = base_input();
+        input.events.push(egui::Event::PointerMoved(pos));
+        input.events.push(egui::Event::PointerButton {
+            pos, pressed: true, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        });
+        frame_out(&mut st, &ctx, input);
+        let id = egui::Id::unique(("layericon", crate::icons::layer::LOCK, 0u32));
+        let response = ctx.read_response(id).unwrap();
+        assert!(response.is_pointer_button_down_on());
+        assert!(st.layer_stroke.is_some(), "captured at {pos:?}, icon {:?}", response.rect);
+        assert_eq!(st.doc.song.layers[0].lock, nbs_core::model::LockMode::Locked);
+    }
+
+    #[test]
+    fn layer_stroke_repeated_moving_presses_across_zoom_levels() {
+        use nbs_core::model::LockMode::{Locked, Normal};
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = EditorState::for_test();
+        st.theme.apply(&ctx);
+        st.window = None;
+        st.doc.song.layers.resize(12, Default::default());
+        frame(&mut st, &ctx);
+        for scale in [0.5, 1.0, 1.5, 2.0] {
+            st.set_canvas_zoom(&ctx, scale, true);
+            st.viewport.set_view_layer(0.0);
+            frame(&mut st, &ctx);
+            frame(&mut st, &ctx);
+            let cell = st.viewport.cell();
+            let top = st.viewport.origin.y - st.viewport.u();
+            for n in 0..32 {
+                let start = 1 + n % 5;
+                let end = if n % 2 == 0 { 0 } else { 7 };
+                let y = top + (start as f32 + 0.5) * cell;
+                let offset = [-11.0, -7.0, 0.0, 7.0, 11.0][n % 5] * scale.min(1.0);
+                let press = egui::pos2(138.0, y + offset);
+                let release = egui::pos2(155.0, top + (end as f32 + 0.5) * cell);
+                let button = |pos, pressed| egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                };
+                let mut input = base_input();
+                input.events.push(egui::Event::PointerMoved(egui::pos2(138.0, y - cell)));
+                input.events.push(button(press, true));
+                if n % 3 == 0 {
+                    frame_out(&mut st, &ctx, input);
+                    input = base_input();
+                }
+                input.events.push(egui::Event::PointerMoved(release));
+                if n % 3 == 1 {
+                    frame_out(&mut st, &ctx, input);
+                    input = base_input();
+                }
+                input.events.push(button(release, false));
+                frame_out(&mut st, &ctx, input);
+                for (row, layer) in st.doc.song.layers.iter().enumerate() {
+                    let inside = (start.min(end)..=start.max(end)).contains(&row);
+                    assert_eq!(layer.lock, if inside { Locked } else { Normal }, "scale={scale} n={n} row={row}");
+                }
+                assert!(st.layer_stroke.is_none());
+                assert!(st.doc.undo());
+            }
+        }
+    }
+
+    #[test]
+    fn layer_stroke_crosses_rows_without_switching_tools_and_undoes_once() {
+        use nbs_core::model::LockMode::{Locked, Normal, Solo};
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = EditorState::for_test();
+        st.theme.apply(&ctx);
+        st.window = None;
+        st.doc.song.layers.resize(6, Default::default());
+        st.doc.song.layers[1].lock = Locked;
+        st.doc.song.layers[3].lock = Solo;
+        for i in 0..6 {
+            st.doc.song.set(i, i, nbs_core::Note::new(0, 45));
+        }
+        frame(&mut st, &ctx);
+        frame(&mut st, &ctx);
+        let y = st.viewport.origin.y + 15.0;
+        let at = |x, row: usize| egui::pos2(x, y + row as f32 * 32.0);
+        let locks = |s: &EditorState| s.doc.song.layers.iter().map(|l| l.lock).collect::<Vec<_>>();
+        drag_between(&mut st, &ctx, at(138.0, 0), at(210.0, 4));
+        assert_eq!(locks(&st), [Locked, Locked, Locked, Locked, Locked, Normal]);
+        assert!(st.layer_stroke.is_none());
+        assert_eq!(st.doc.history.len(), 1);
+        assert!(st.doc.undo());
+        assert_eq!(locks(&st), [Normal, Locked, Normal, Solo, Normal, Normal]);
+        assert!(st.doc.redo());
+        drag_between(&mut st, &ctx, at(138.0, 4), at(138.0, 0));
+        assert_eq!(locks(&st), [Normal; 6]);
+        drag_between(&mut st, &ctx, at(156.0, 1), at(138.0, 5));
+        assert_eq!(locks(&st), [Normal, Solo, Solo, Solo, Solo, Solo]);
+        assert!(st.doc.undo());
+        drag_between(&mut st, &ctx, at(174.0, 0), at(174.0, 4));
+        assert_eq!(st.doc.selection.len(), 5);
+        drag_between(&mut st, &ctx, at(174.0, 3), at(174.0, 1));
+        assert_eq!(st.doc.selection.len(), 2);
+        assert!(st.doc.undo());
+        assert_eq!(st.doc.selection.len(), 5);
+        assert!(st.doc.undo());
+        assert_eq!(st.doc.song.total_blocks, 6);
+    }
+
+    #[test]
+    fn layer_stroke_uses_press_position_and_final_range_in_one_frame() {
+        use nbs_core::model::LockMode::{Locked, Normal, Solo};
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = EditorState::for_test();
+        st.theme.apply(&ctx);
+        st.window = None;
+        st.doc.song.layers.resize(6, Default::default());
+        st.doc.song.layers[4].lock = Solo;
+        frame(&mut st, &ctx);
+        frame(&mut st, &ctx);
+        let at = |row: u32| egui::pos2(138.0, st.viewport.origin.y + 15.0 + row as f32 * 32.0);
+        let button = |row, pressed| egui::Event::PointerButton {
+            pos: at(row),
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        let mut input = base_input();
+        input.events.extend([
+            egui::Event::PointerMoved(at(0)),
+            button(1, true),
+            egui::Event::PointerMoved(at(5)),
+            button(2, false),
+        ]);
+        frame_out(&mut st, &ctx, input);
+        let locks: Vec<_> = st.doc.song.layers.iter().map(|layer| layer.lock).collect();
+        assert_eq!(locks, [Normal, Locked, Locked, Normal, Solo, Normal]);
+        assert!(st.layer_stroke.is_none());
+        assert_eq!(st.doc.history.len(), 1);
+    }
+
+    #[test]
+    fn layer_stroke_scrolls_and_backtracking_restores_rows() {
+        use nbs_core::model::LockMode::Locked;
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = EditorState::for_test();
+        st.theme.apply(&ctx);
+        st.window = None;
+        st.doc.song.layers.resize(100, Default::default());
+        frame(&mut st, &ctx);
+        frame(&mut st, &ctx);
+        let top = st.viewport.origin.y;
+        let bottom = top + st.viewport.size.y;
+        let send = |st: &mut EditorState, y, button: Option<bool>| {
+            let mut raw = base_input();
+            let pos = egui::pos2(138.0, y);
+            raw.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = button {
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                });
+            }
+            frame_out(st, &ctx, raw);
+        };
+        send(&mut st, top + 15.0, Some(true));
+        assert_eq!(st.doc.song.layers[0].lock, Locked);
+        assert_eq!(st.audio_rev, st.doc.song.rev);
+        for _ in 0..8 {
+            send(&mut st, bottom - 1.0, None);
+        }
+        assert!(st.viewport.view_layer() > 0.0);
+        assert_eq!(st.audio_rev, st.doc.song.rev);
+        send(&mut st, top + 50.0, None);
+        send(&mut st, top + 120.0, Some(false));
+        let end = (st.viewport.view_layer() + 121.0 / 32.0) as usize;
+        assert!(st.doc.song.layers[..=end].iter().all(|l| l.lock == Locked));
+        assert!(st.doc.song.layers[end + 1..].iter().all(|l| l.lock != Locked));
+        assert!(st.layer_stroke.is_none());
+        assert_eq!(st.doc.history.len(), 1);
+        assert!(st.doc.undo());
+        assert!(st.doc.song.layers.iter().all(|l| l.lock != Locked));
+    }
+
+    #[test]
+    fn layer_stroke_stops_on_focus_loss_and_ignores_later_motion() {
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = EditorState::for_test();
+        st.theme.apply(&ctx);
+        st.window = None;
+        st.doc.song.layers.resize(6, Default::default());
+        frame(&mut st, &ctx);
+        frame(&mut st, &ctx);
+        let pos = egui::pos2(138.0, st.viewport.origin.y + 15.0);
+        let mut input = base_input();
+        input.events.push(egui::Event::PointerMoved(pos));
+        input.events.push(egui::Event::PointerButton {
+            pos, pressed: true, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        });
+        frame_out(&mut st, &ctx, input);
+        assert!(st.layer_stroke.is_some());
+        let mut lost = base_input();
+        lost.focused = false;
+        frame_out(&mut st, &ctx, lost);
+        assert!(st.layer_stroke.is_none());
+        let mut moved = base_input();
+        moved.events.push(egui::Event::PointerMoved(pos + egui::vec2(0.0, 96.0)));
+        frame_out(&mut st, &ctx, moved);
+        assert!(st.doc.song.layers[1..].iter().all(|l| l.lock == nbs_core::model::LockMode::Normal));
+    }
+
     /// 按住 → 移到终点 → 松手，三段各占一帧。原版的 `hsdrag` / `vdrag` 正是这个
     /// 语义：按下落在哪块就认死那块，滑出判定区也照那块算，松手才清零。
     fn drag_between(

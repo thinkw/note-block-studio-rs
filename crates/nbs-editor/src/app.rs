@@ -277,6 +277,10 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState) {
             // 就把它的拖拽关掉，只留我们这一条。
             .resizable(false)
             .show(root, |ui| show_layers_panel(state, ui));
+        // 连续划过图层直接写文档，即使这一帧没有排队命令也要更新播放事件。
+        state.sync_audio_events();
+    } else {
+        state.layer_stroke = None;
     }
 
     egui::CentralPanel::default().frame(tight()).show(root, |ui| {

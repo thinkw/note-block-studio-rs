@@ -397,6 +397,12 @@ fn pointer_state(hovered: bool, held: bool) -> usize {
     }
 }
 
+/// 拖动按钮与绘制控件共用命中框，补足 egui 的近邻点击容差，不跨到相邻行或列。
+pub(crate) fn layer_hit_rect(at: Pos2, size: f32, cell: f32, pitch: f32, radius: f32) -> Rect {
+    let pad = |span: f32| ((span - size) * 0.5).clamp(0.0, radius);
+    Rect::from_min_size(at, Vec2::splat(size)).expand2(Vec2::new(pad(pitch), pad(cell)))
+}
+
 /// 原版 `spr_frame4` / `draw_layericon` / `draw_macroicon` 的按钮边长。
 const LAYER_ICON: f32 = 16.0;
 /// 原版 `spr_volume` / `spr_stereo` 的字形尺寸。
@@ -761,13 +767,19 @@ impl Bank {
         pressed: bool,
         th: &Theme,
         scale: f32,
+        cell: f32,
         hires: bool,
     ) -> bool {
         let size = Vec2::splat(LAYER_ICON * scale);
-        let rect = Rect::from_min_size(at, size);
+        let stroke = row != u32::MAX && index <= layer::SELECT;
+        let rect = if stroke {
+            layer_hit_rect(at, size.x, cell, crate::layers_panel::BTN_PITCH, ui.style().interaction.interact_radius)
+        } else {
+            Rect::from_min_size(at, size)
+        };
         let id = Id::unique(("layericon", index, row));
         let resp = ui.interact(rect, id, Sense::click_and_drag());
-        let hovered = resp.hovered();
+        let hovered = resp.hovered() && (!stroke || ui.rect_contains_pointer(rect));
         let down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
         let press_now = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         // 划进来：上一帧划过的是别的按钮，这一帧在本按钮上且按着左键。
@@ -777,7 +789,8 @@ impl Bank {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(Id::unique("layericon_prev_hover"), id));
         }
-        let state = pointer_state(hovered, hovered && down);
+        // 批量按钮的按下外观只由实际图层状态决定，拖过相邻列也不会显示假按下。
+        let state = pointer_state(hovered, !stroke && hovered && down);
         let p = ui.painter();
         self.frame4_blit(p, at, if pressed { 2 } else { state }, size, th, hires);
         let push = if state == 2 || pressed { Vec2::splat(scale) } else { Vec2::ZERO };

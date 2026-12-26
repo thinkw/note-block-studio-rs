@@ -214,6 +214,41 @@ impl History {
         self.trim();
     }
 
+    // 收缩或跨过起点时撤回临时范围，不把拖动的中间位置留在重做栈里。
+    pub(crate) fn retract_layer_stroke(&mut self, song: &mut Song, selection: &mut Selection) -> bool {
+        if self.can_redo() || self.cursor == 0 {
+            return false;
+        }
+        let edit = self.entries.pop_back().unwrap();
+        self.cursor -= 1;
+        if let Some(layers) = edit.layers {
+            song.layers = layers.before;
+            song.rev += 1;
+        } else {
+            edit.apply(song, selection, true);
+        }
+        true
+    }
+
+    // 同一笔每行只处理一次，新增的格子与上一段不相交。保留起点快照，只更新终点。
+    pub(crate) fn extend_layer_stroke(&mut self, mut edit: Edit) {
+        // 历史被清空或重置时，新段必须独立入栈。
+        if !self.can_redo() {
+            if let Some(last) = self.entries.back_mut() {
+                if let (Some(old), Some(new)) = (&mut last.layers, &mut edit.layers) {
+                    old.after = std::mem::take(&mut new.after);
+                    return;
+                }
+                if let (Some(old), Some(new)) = (&mut last.selection, &mut edit.selection) {
+                    old.1 = std::mem::take(&mut new.1);
+                    last.cells.extend(edit.cells);
+                    return;
+                }
+            }
+        }
+        self.push(edit);
+    }
+
     fn trim(&mut self) {
         while self.entries.len() > self.capacity {
             self.entries.pop_front();

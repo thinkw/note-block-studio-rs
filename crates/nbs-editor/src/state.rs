@@ -1404,6 +1404,7 @@ pub struct EditorState {
     pub event_edit: EventEditDraft,
     /// 图层音量/声像拖拽预览（松开时才提交一条历史，避免拖拽产生几百条）。
     pub layer_drag: Option<LayerDrag>,
+    pub(crate) layer_stroke: Option<nbs_core::document::LayerStroke>,
     pub reference_drag: Option<ReferenceDrag>,
     /// 原版 `obj_removeeff` 实例：删除音符时格子上的淡出边框。
     /// `rel` 是相对当前视口左上格的格坐标（原版存 `xx - starta`，不随滚动移动）。
@@ -1846,6 +1847,7 @@ impl EditorState {
             editing_layer_name: None,
             event_edit: EventEditDraft::default(),
             layer_drag: None,
+            layer_stroke: None,
             reference_drag: None,
             remove_effects: Vec::new(),
             undo_fx: None,
@@ -2049,6 +2051,7 @@ impl EditorState {
         self.prefs.metronome = false;
         self.prefs.mono = false;
         self.interaction.mode = crate::interaction::DragMode::None; // timeline_pressa = -1
+        self.layer_stroke = None;
         self.layer_drag = None; // dragvolb = 0
         self.reference_drag = None;
     }
