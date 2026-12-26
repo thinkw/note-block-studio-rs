@@ -1,8 +1,7 @@
 //! D 模块的核心：超大滚动网格画布。
 //!
-//! 每帧只遍历 `[start_tick, start_tick + 可见列数)` × `[start_layer, +可见行数)`，
-//! 音符查询走 [`nbs_core::model::Song::notes_in_view`]（`BTreeMap::range` + colfirst/collast
-//! 早退），因此打开几十万 tick 的工程也不会因为「遍历全部音符」而卡死。
+//! 各种缩放共用歌曲坐标分块。仅访问与视口相交的块，内容变化时按行列范围核对。
+//! 方块背景按块提交，文字、图标和交互反馈只处理可见格。
 //! 底色与网格线先攒进 `Vec<Shape>` 一次 `Painter::extend` 提交，音符随后直接贴在它们上面
 //! （原版 `control_draw` 就是这个顺序：线在下、方块在上）。
 
@@ -228,7 +227,7 @@ fn show_player_info(state: &mut EditorState, ui: &mut Ui, area: Rect) {
     let marker = state.marker();
     let enda = state.doc.song.enda as f64;
     // 原版 `totalcols` = 画布可见列数；拖条上限 = `enda + totalcols`（:2374）。
-    let totalcols = (area.width() / state.viewport.cell()).floor() as f64;
+    let totalcols = (area.width() / state.viewport.cell_width()).floor() as f64;
 
     let big_x = center.x + if fluent { -64.0 } else { 70.0 };
     let med_x = center.x + if fluent { -21.0 } else { 70.0 };
@@ -413,7 +412,7 @@ fn player_dragbar(
 /// 不是观感问题。`note_offset` 那一项仍然不带：这一整段命中判定要求停播
 /// （`control_draw.gml:124`），而亚格没有这个前提。
 fn ruler_tick(vp: &Viewport, x: f32) -> f64 {
-    vp.view_tick() + (x - vp.origin.x) as f64 / vp.cell() as f64
+    vp.view_tick() + (x - vp.origin.x) as f64 / vp.cell_width() as f64
 }
 
 /// 播放头所在的原始横坐标（逻辑像素，可能带小数）：`starta + (marker_pos - starta) * 32`
@@ -422,7 +421,7 @@ fn ruler_tick(vp: &Viewport, x: f32) -> f64 {
 fn marker_x(state: &EditorState) -> f32 {
     let vp = &state.viewport;
     let m = state.marker().max(0.0);
-    vp.tick_x(m.floor() as i64) + (m.fract() as f32) * vp.cell()
+    vp.tick_x(m.floor() as i64) + (m.fract() as f32) * vp.cell_width()
 }
 
 /// 把逻辑坐标吸附到整物理像素，和 #114 网格竖线（`draw_grid` 里那条 `snap`）同一个口径。
@@ -466,7 +465,7 @@ fn clamp_section(state: &mut EditorState) {
     if !state.section_exists {
         return;
     }
-    let totalcols = (state.viewport.size.x / state.viewport.cell()).floor() as i64;
+    let totalcols = (state.viewport.size.x / state.viewport.cell_width()).floor() as i64;
     let bound = state.doc.song.enda as i64 + totalcols;
     state.section_start = state.section_start.clamp(0, bound);
     state.section_end = state.section_end.clamp(0, bound);
@@ -606,7 +605,7 @@ fn handle_timeline_input(state: &mut EditorState, input: &InputSnapshot, rect: R
 /// 第四条 `menubar_open` 是顶部菜单的下拉：原版走的是同一个 `window += w_menu`
 /// （show_menu_ext.gml:21），egui 的菜单不认画布这套裸输入，只能自己补上这道门
 /// （用户要求 #129）。
-fn canvas_blocked(state: &EditorState) -> bool {
+pub(crate) fn canvas_blocked(state: &EditorState) -> bool {
     state.window.is_some()
         || state.insbox_open
         || state.context_menu.is_some()
@@ -753,15 +752,15 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
             start_layer,
         } => {
             if let Some(pos) = input.pointer {
-                let c = state.viewport.cell();
+                let size = state.viewport.cell_size();
                 // 按下记的是含亚格的真实位置，这里也就写回含亚格的位置：
                 // 拖多少像素走多少像素，松手不会回弹到整格。
                 state
                     .viewport
-                    .set_view_tick(start_tick - (pos.x - start.x) as f64 / c as f64);
+                    .set_view_tick(start_tick - (pos.x - start.x) as f64 / size.x as f64);
                 state
                     .viewport
-                    .set_view_layer(start_layer - (pos.y - start.y) as f64 / c as f64);
+                    .set_view_layer(start_layer - (pos.y - start.y) as f64 / size.y as f64);
             }
             state.interaction.cursor = CursorIcon::Grabbing;
         }
@@ -832,7 +831,7 @@ fn edge_scroll(state: &mut EditorState, input: &InputSnapshot, rect: Rect) {
     {
         let cell = state.viewport.cell();
         if let Some(pos) = state.interaction.pressed_pos.as_mut() {
-            pos.x -= moved_x as f32 * cell;
+            pos.x -= moved_x as f32 * state.viewport.cell_width();
             pos.y -= moved_y as f32 * cell;
         }
     }
@@ -1124,7 +1123,7 @@ fn scroll_bars(state: &mut EditorState, input: &InputSnapshot, cell: f32, axis: 
     if src == Vec2::ZERO {
         return;
     }
-    let step = |d: f32| -> f32 {
+    let step = |d: f32, pitch: f32| -> f32 {
         let notches = d.abs() / NOTCH_PX;
         let whole = notches.round();
         if whole >= 1.0 && (notches - whole).abs() < NOTCH_TOLERANCE {
@@ -1133,17 +1132,18 @@ fn scroll_bars(state: &mut EditorState, input: &InputSnapshot, cell: f32, axis: 
             -d.signum() * whole * speed
         } else {
             // 碎格：原版的 `delta / 32`，这里 32 就是当前格距 → 一屏幕像素对一屏幕像素。
-            -d / cell.max(1.0)
+            -d / pitch
         }
     };
+    let width = state.viewport.cell_width();
     let (hx, vy) = match axis {
         // Shift + 滚轮让纵向那一格去走横向条：端口既有约定，原版没有这一条。
         // egui 已把带 shift 的那帧合成到 x 轴（`input_state/mod.rs:329-332`），所以取两轴之和，
         // 不能只读 `src.y`（真流里它恒为 0，整条 shift 滚轮就废了）。
-        BarAxis::Both if input.shift => (step(src.x + src.y), 0.0),
-        BarAxis::Both => (step(src.x), step(src.y)),
-        BarAxis::Horizontal => (step(if src.x != 0.0 { src.x } else { src.y }), 0.0),
-        BarAxis::Vertical => (0.0, step(if src.y != 0.0 { src.y } else { src.x })),
+        BarAxis::Both if input.shift => (step(src.x + src.y, width), 0.0),
+        BarAxis::Both => (step(src.x, width), step(src.y, cell)),
+        BarAxis::Horizontal => (step(if src.x != 0.0 { src.x } else { src.y }, width), 0.0),
+        BarAxis::Vertical => (0.0, step(if src.y != 0.0 { src.y } else { src.x }, cell)),
     };
     let cur = (state.viewport.view_tick(), state.viewport.view_layer());
     let hi = (
@@ -1260,7 +1260,7 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
     let p = ui.painter().with_clip_rect(rect);
     let th = &state.theme;
     let vp = &state.viewport;
-    let cell = vp.cell();
+    let cell = vp.cell_width();
     // 偏离原版（用户要求 #90）：带内的装饰尺寸——刻度数字、刻度线、区间帽、
     // 播放头的箭头帽和竖线宽度——钉在 100% 档，只有横向的 tick 位置跟格距走。
     // 原版整条标尺带连字一起乘 `window_scale`，缩到 10% 时指针不到 1px 就消失了。
@@ -1384,11 +1384,12 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
     // 原版 control_draw.gml:1147-1167：标尺上的「BPM = N」速度盒。队列是从最后一枚
     // （最靠下的）往回画的，后面的（更靠上的）过不了 `yy > last_tc_y`，
     // 所以每个 tick 列最终只留下最靠下的一枚 Tempo Changer。
-    if let Some(bank) = state.icons.bank() {
+    let has_tempo = state.doc.song.custom_instruments.iter().any(|i| i.name == TEMPO_CHANGER_NAME);
+    if let Some(bank) = state.icons.bank().filter(|_| has_tempo) {
         let mut next_box = rect.left();
         for a in 0..=vp.columns() {
             let tick = vp.start_tick + a;
-            if cell < 8.0 && vp.tick_x(tick as i64) < next_box {
+            if (cell < 8.0 || vp.horizontal_ratio < 1.0) && vp.tick_x(tick as i64) < next_box {
                 continue;
             }
             let Some(col) = state.doc.song.column(tick) else {
@@ -1513,29 +1514,39 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
     }
 }
 
+#[path = "canvas_cache.rs"]
+mod canvas_cache;
+pub(crate) use canvas_cache::CanvasCache;
+
+fn overview_color(song: &nbs_core::model::Song, instrument: u8) -> Color32 {
+    use crate::fx::tiles::{instrument_color, NotePalette};
+    static PALETTE: std::sync::LazyLock<NotePalette> = std::sync::LazyLock::new(NotePalette::open);
+    PALETTE.color(instrument).unwrap_or_else(|| {
+        instrument_color(song.instrument_name(instrument), instrument)
+    })
+}
+
 // 小于 8 个物理像素时合批画色块。亚像素音符按中心点归并，选中音符优先。
 #[derive(Default)]
 struct OverviewBlocks {
     mesh: egui::Mesh,
     pixels: std::collections::HashMap<(i32, i32), Color32>,
+    size: Vec2,
 }
 
 impl OverviewBlocks {
     fn add(&mut self, state: &EditorState, at: Pos2, note: Note, opacity: f32, selected: bool, ppi: f32) {
-        let size = state.viewport.cell() * ppi;
+        let size = self.size * ppi;
         let color = if selected {
             state.theme.accent
         } else {
-            use crate::fx::tiles::{instrument_color, NotePalette};
-            static PALETTE: std::sync::LazyLock<NotePalette> = std::sync::LazyLock::new(NotePalette::open);
-            let c = PALETTE.color(note.instrument).unwrap_or_else(|| {
-                instrument_color(state.doc.song.instrument_name(note.instrument), note.instrument)
-            });
+            let c = overview_color(&state.doc.song, note.instrument);
             alpha(c, (opacity.clamp(0.5, 1.0) * 255.0) as u8)
         };
-        if size < 1.0 {
-            let center = at * ppi + Vec2::splat(size * 0.5);
-            let key = (center.x.floor() as i32, center.y.floor() as i32);
+        if size.x < 1.0 {
+            let center = at * ppi + size * 0.5;
+            let y = if size.y < 1.0 { center.y.floor() } else { (at.y * ppi).round() };
+            let key = (center.x.floor() as i32, y as i32);
             if selected {
                 self.pixels.insert(key, color);
             } else {
@@ -1543,18 +1554,20 @@ impl OverviewBlocks {
             }
         } else {
             let snap = |v: f32| snap_px(v, ppi);
-            let end = at + Vec2::splat(state.viewport.cell());
-            self.mesh.add_colored_rect(
-                Rect::from_min_max(pos2(snap(at.x), snap(at.y)), pos2(snap(end.x), snap(end.y))),
-                color,
-            );
+            let end = at + self.size;
+            let mut rect = Rect::from_min_max(pos2(snap(at.x), snap(at.y)), pos2(snap(end.x), snap(end.y)));
+            if size.x < size.y && size.x >= 6.0 {
+                self.mesh.add_colored_rect(rect, color.gamma_multiply(0.65));
+                rect = rect.shrink(1.0 / ppi);
+            }
+            self.mesh.add_colored_rect(rect, color);
         }
     }
 
     fn paint(mut self, p: &Painter, ppi: f32) {
         for ((x, y), color) in self.pixels {
             let min = pos2(x as f32 / ppi, y as f32 / ppi);
-            self.mesh.add_colored_rect(Rect::from_min_size(min, Vec2::splat(1.0 / ppi)), color);
+            self.mesh.add_colored_rect(Rect::from_min_size(min, Vec2::new(1.0 / ppi, snap_px(self.size.y, ppi).max(1.0 / ppi))), color);
         }
         if !self.mesh.is_empty() {
             p.add(self.mesh);
@@ -1567,6 +1580,8 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
     let th = &state.theme;
     let vp = &state.viewport;
     let cell = vp.cell();
+    let width = vp.cell_width();
+    let ux = width / 32.0;
     let u = vp.u();
     let (t0, t1, l0, l1) = vp.visible_range();
     let ts = state.doc.song.meta.ticks_per_bar().max(1);
@@ -1589,7 +1604,7 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
         // 原版 `window_scale` 是「一个画布像素 = 屏幕上几个物理像素」。端口 #80 之后
         // 把它拆成了 `viewport.scale`（相对系统 DPI）× egui 的 `pixels_per_point`
         // （见 `state.rs:1750-1752`），这里合回去，缩放相关的判断一律按原版的口径走。
-        let eff = u * ppi;
+        let eff = ux * ppi;
         let small = eff < 1.0 - 0.001;
         // 竖线的落点和宽度都量化到整数物理像素。原版所有线都画在整数逻辑坐标上
         // （`control_draw.gml:307` 的 `note_offset` 被 `floor` 过），整幅画在固定分辨率
@@ -1614,7 +1629,7 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
         // 半个屏幕像素、被过滤摊成一片灰；端口是硬边绘制，不丢会在密集处连成一片，
         // 反而比原版更抢眼。留 0.001 的余量：`viewport.scale` 是「绝对缩放 ÷ 系统 DPI」
         // 算出来的，150% 系统缩放下取 50% 档会折回 0.49999997，不能让它掉到下一档。
-        let bar_stride = ((24.0 / (ts as f32 * cell * ppi)).ceil().max(1.0) as u32)
+        let bar_stride = ((24.0 / (ts as f32 * width * ppi)).ceil().max(1.0) as u32)
             .next_power_of_two();
         let draw_beat = eff > 0.201;
         let draw_sub_beat = eff >= 0.5 - 0.001;
@@ -1675,50 +1690,24 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
     };
     let hover = state.hover_cell.map(|(t, l)| (t as i64, l as i64));
 
-    // 音符：唯一的查询入口，保证只处理可见区域
     let ppi = ui.ctx().pixels_per_point();
-    let overview = cell * ppi < 8.0;
-    let mut blocks = OverviewBlocks::default();
-    let notes = state.doc.song.notes_in_view(t0, t1, l0, l1);
-    let visible_count = notes.len();
-    for (tick, layer, note) in notes {
-        let (tick, layer) = (tick as i64, layer as i64);
-        // 原版 `c = 0.5 * (vel / 100) + 0.25`，鼠标压着（select = 0）或落在加选框内再 +0.5。
-        // 「音符盒不透明」(fade) 勾上时这两步都不做，`c` 恒为 1（`control_draw.gml:398-405`）。
-        let in_box = !box_subtract && inside_box(tick, layer);
-        let hovered = box_sel.is_none() && hover == Some((tick, layer));
-        let mut c = if state.flags.fade {
-            1.0
-        } else {
-            0.25 + 0.5 * (note.velocity as f32 / 100.0)
-        };
-        if !state.flags.fade && (in_box || hovered) {
-            c += 0.5;
-        }
-        let at = vp.cell_rect(tick, layer).min;
-        if overview {
-            blocks.add(state, at, note, c, in_box, ppi);
-            continue;
-        }
-        push_note(
-            state,
-            &p,
-            at,
-            note,
-            c,
-            if in_box {
-                state.prefs.selection_alpha
-            } else {
-                0.0
-            },
-        );
-    }
+    let size = vp.cell_size();
+    let mut blocks = OverviewBlocks { size, ..Default::default() };
+    let mut cache = std::mem::take(&mut state.canvas_cache);
+    let active = canvas_cache::Highlights {
+        hover: hover.filter(|_| box_sel.is_none()),
+        selection: box_sel.filter(|_| !box_subtract),
+    };
+    let visible_count = cache.draw(state, &p, &mut blocks, active);
+    let overview = cache.is_overview();
 
     // 消音器导引带：原版 `control_draw.gml:352-366` 也是逐列扫完整列（不限可见层），
     // 再交给 `draw_sound_stopper_guide` 裁到可见范围；闸门同样是「显示音符盒数值」。
     // 逐列画完再画下一列，等价于在这里一次性补上：带子只有 16px 宽，最多多压到
     // 前一列的右边缘 2px，而前一列的音符在原版里也是先画的。
-    if !overview && state.flags.show_numbers {
+    if !overview && state.flags.show_numbers
+        && state.doc.song.custom_instruments.iter().any(|i| i.name == SOUND_STOPPER_NAME)
+    {
         if let Some(bank) = state.icons.bank() {
             let dark = th.kind == ThemeKind::Dark || (th.kind == ThemeKind::Fluent && th.fdark);
             let visible_rows = (rect.height() / cell).floor() as i64;
@@ -1744,7 +1733,7 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
                         vp.layer_y(ds),
                         cell * (de - ds + 1) as f32,
                         dark,
-                        u,
+                        ux,
                     );
                 }
             }
@@ -1757,6 +1746,7 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
     // 减选框压住的那格固定 0.5*0.625。低强度（≤0.4）悬停时直接乘 0，照抄。
     let sel = &state.doc.selection;
     let sel_alpha = state.prefs.selection_alpha;
+    let mut selected_blocks = None;
     if !sel.is_empty() {
         if let Some((bx0, by0, bx1, by1)) = sel.bounds() {
             if vp.rect_intersects(bx0, by0, bx1, by1) {
@@ -1781,13 +1771,22 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
                     let pos = vp.cell_rect(at, al).min;
                     if overview {
                         blocks.add(state, pos, n.note, 1.0, salpha > 0.0, ppi);
-                    } else {
-                        push_note(state, &p, pos, n.note, 1.0, salpha);
+                    } else if let Some(slices) = cache.slices() {
+                        let (_, mesh) = selected_blocks.get_or_insert_with(|| {
+                            (p.add(Shape::Noop), egui::Mesh::with_texture(slices.texture))
+                        });
+                        let index = canvas_cache::frame_index(note_style(state), n.note);
+                        slices.append(mesh, pos, index, 1.0);
+                        push_note(state, &p, size, pos, n.note, 1.0, salpha);
                     }
                 }
             }
         }
     }
+    if let Some((idx, mesh)) = selected_blocks {
+        p.set(idx, mesh);
+    }
+    state.canvas_cache = cache;
     if overview {
         blocks.paint(&p, ppi);
     }
@@ -1846,7 +1845,7 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
                 continue;
             }
             p.rect_stroke(
-                vp.cell_rect(*tick as i64, *layer as i64).shrink(2.0 * u),
+                vp.cell_rect(*tick as i64, *layer as i64).shrink2(Vec2::new(2.0 * ux, 2.0 * u)),
                 0.0,
                 stroke,
                 StrokeKind::Inside,
@@ -1888,16 +1887,16 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
         let a = fx.alpha();
         let e = 0.5 - a;
         let base = pos2(
-            vp.origin.x + fx.rel.0 as f32 * cell,
+            vp.origin.x + fx.rel.0 as f32 * width,
             vp.origin.y + fx.rel.1 as f32 * cell,
         );
         let r = Rect::from_min_max(
             pos2(
-                base.x + 2.0 * u - e * 20.0 * u,
+                base.x + 2.0 * ux - e * 20.0 * ux,
                 base.y + 2.0 * u - e * 20.0 * u,
             ),
             pos2(
-                base.x + 30.0 * u + e * 18.0 * u,
+                base.x + 30.0 * ux + e * 18.0 * ux,
                 base.y + 30.0 * u + e * 20.0 * u,
             ),
         );
@@ -1918,14 +1917,25 @@ fn marker_color(th: &Theme, blackout: bool) -> Color32 {
     }
 }
 
+fn note_style(state: &EditorState) -> BlockSet {
+    let flags = &state.flags;
+    match (flags.use_colors, flags.use_shapes) {
+        (true, true) => BlockSet::ColorShape,
+        (true, false) => BlockSet::Color,
+        (false, true) => BlockSet::Shape,
+        (false, false) => BlockSet::Plain,
+    }
+}
+
 /// 原版 `draw_block(x, y, ins, key, pan, vel, pit, alpha, selalpha)`：
-/// 方块精灵 → 乐器图标 → 音高偏移蒙版 → 不兼容红框 → 选中叠层 → 数值 / 键名两行文字。
+/// 背景已由画布缓存批量绘制。乐器图标 → 音高偏移蒙版 → 不兼容红框 → 选中叠层 → 数值 / 键名两行文字。
 /// 精灵库缺失时整格不画（原版没有「无贴图的音符」）。
 /// 原版所有偏移都是写死的像素：方块 32、图标 16（左上角在 `xx + 16, yy + 16`）、
 /// 数值在 `xx + 16 - 8 * use_icons, yy + 16`、键名在 `xx + 16, yy + 4`。
 fn push_note(
     state: &EditorState,
     p: &Painter,
+    size: Vec2,
     at: Pos2,
     note: Note,
     block_alpha: f32,
@@ -1937,26 +1947,11 @@ fn push_note(
     let th = &state.theme;
     let flags = &state.flags;
     let u = state.viewport.u();
-    let size = Vec2::splat(state.viewport.cell());
+    let compressed = size.x < size.y;
     let index = note.instrument as usize;
     let first_custom = FIRST_CUSTOM_INDEX as usize;
     let iscustom = index >= first_custom;
-    let set = match (flags.use_colors, flags.use_shapes) {
-        (true, true) => BlockSet::ColorShape,
-        (true, false) => BlockSet::Color,
-        (false, true) => BlockSet::Shape,
-        (false, false) => BlockSet::Plain,
-    };
-    // 原版：`!use_colors && !use_shapes` 时帧号恒为 1（spr_block 只有一帧）；
-    // 其余走 `block_frame` —— 瀑布胶囊的底色取的是同一帧，两边必须同一个算式。
-    let frame = if matches!(set, BlockSet::Plain) {
-        1
-    } else {
-        crate::icons::block_frame(index, first_custom)
-    };
-    bank.block(p, at, set, frame, size, block_alpha);
-
-    if flags.use_icons {
+    if flags.use_icons && !compressed {
         let icon_at = pos2(at.x + 16.0 * u, at.y + 16.0 * u);
         let icon_size = Vec2::splat(16.0 * u);
         if iscustom {
@@ -1989,7 +1984,7 @@ fn push_note(
     if flags.show_incompatible && note.is_out_of_range() {
         let r = Rect::from_min_max(
             pos2(at.x + 1.0 * u, at.y + 1.0 * u),
-            pos2(at.x + 32.0 * u, at.y + 32.0 * u),
+            at + size,
         );
         p.rect_stroke(r, 0.0, Stroke::new(1.0_f32 * u, C_RED), StrokeKind::Inside);
     }
@@ -2005,6 +2000,10 @@ fn push_note(
     };
     // 端口自加（用户要求 #92）：界面缩放低于 `note_text_min_percent` 时，方块上的两行字
     // 一起收掉，只留方块、图标和红框。原版没有这一档（它最低只到 50%，字照样画）。
+    if compressed {
+        compressed_labels(state, p, Rect::from_min_size(at, size), note, text_alpha);
+        return;
+    }
     if state.hide_note_text {
         return;
     }
@@ -2038,6 +2037,52 @@ fn push_note(
 
 /// 原版 `draw_block` 的 `show_numbers` 分支：两个事件乐器各有专属文字，
 /// 只有其余乐器才按 `editmode` 取那一串数字。
+/// 先测量完整字形，再决定该行是否放得下。
+fn compressed_labels(state: &EditorState, p: &Painter, r: Rect, note: Note, opacity: f32) {
+    let ppi = p.ctx().pixels_per_point();
+    let width = r.width() * ppi;
+    let mut font = crate::fonts::scaled(main_font(), state.viewport.u());
+    font.size = font.size.min(r.width() * 0.59).min(r.height() * 0.42);
+    let ink = alpha(Color32::WHITE, (opacity * 255.0) as u8);
+    let layout = |s, color| {
+        let g = p.layout_no_wrap(s, font.clone(), color);
+        (g.size().x + 1.0 / ppi <= r.width() && g.size().y <= r.height() * 0.5).then_some(g)
+    };
+    let text = !state.hide_note_text && font.size * ppi >= 7.0;
+    let number = if text && state.flags.show_numbers {
+        layout(note_label(state, note), ink)
+    } else { None };
+    let name = if text && width >= 18.0 {
+        let color = if state.theme.kind == ThemeKind::Dark { ink } else { alpha(C_YELLOW, ink.a()) };
+        layout(key_name(note.key, state.flags.show_octaves, state.flags.flats), color)
+    } else { None };
+    let center = r.center();
+    let side = (r.height() * 0.45).min(r.width() * 0.42);
+    let icon = state.flags.use_icons && width >= 18.0 && side * ppi >= 8.0
+        && number.as_ref().is_none_or(|g| g.size().x + side + 2.0 / ppi <= r.width());
+    let lower = if name.is_some() { center.y + r.height() * 0.235 } else { center.y };
+    if let Some(g) = name {
+        let y = if number.is_some() || icon { center.y - r.height() * 0.235 } else { center.y };
+        p.galley(pos2(center.x, y) - g.size() * 0.5, g, ink);
+    }
+    let number_w = number.as_ref().map_or(0.0, |g| g.size().x + 1.0 / ppi);
+    if let Some(g) = number {
+        let x = center.x - if icon { (side + 1.0 / ppi) * 0.5 } else { 0.0 };
+        p.galley(pos2(x, lower) - g.size() * 0.5, g, ink);
+    }
+    if icon {
+        if let Some(bank) = state.icons.bank() {
+            let pos = pos2(center.x + (number_w - side) * 0.5, lower - side * 0.5);
+            let index = note.instrument as usize;
+            if index < FIRST_CUSTOM_INDEX as usize {
+                bank.instrument_glyph(p, pos, index, Vec2::splat(side), opacity);
+            } else {
+                bank.compressed_custom_glyph(p, pos, index, state.doc.song.instrument_name(note.instrument), side, opacity);
+            }
+        }
+    }
+}
+
 fn note_label(state: &EditorState, note: Note) -> String {
     let name = state.doc.song.instrument_name(note.instrument);
     if name == TEMPO_CHANGER_NAME {
@@ -3759,11 +3804,131 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_edits_and_section_use_compressed_coordinates() {
+        let _prefs = crate::isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = ruler_state();
+        let g = grid_rect();
+        st.viewport.origin = g.min;
+        for ratio in [1.0, 0.5, 0.25, 0.1, 0.05, 0.01] {
+            st.viewport.horizontal_ratio = ratio;
+            st.section_exists = false;
+            let t = (96.0 / st.viewport.cell_width()).round() as i64;
+            let pt = st.viewport.cell_rect(t, 1).center();
+            for press in [true, false] {
+                let event = mouse_xy(pt.x, pt.y, press, press, !press);
+                handle_grid_input(&mut st, &event, g);
+                st.flush(&ctx);
+            }
+            assert!(st.doc.song.has(t as u32, 1));
+            for press in [true, false] {
+                let event = InputSnapshot {
+                    secondary_pressed: press, secondary_down: press, secondary_released: !press,
+                    ..mouse_xy(pt.x, pt.y, false, false, false)
+                };
+                handle_grid_input(&mut st, &event, g);
+                st.flush(&ctx);
+            }
+            assert!(!st.doc.song.has(t as u32, 1));
+            let end = st.viewport.cell_rect(t + 3, 1).center();
+            handle_timeline_input(&mut st, &mouse(pt.x, true, true, false), ruler_rect(), g);
+            handle_timeline_input(&mut st, &mouse(end.x, false, true, false), ruler_rect(), g);
+            assert_eq!((st.section_start, st.section_end), (t, t + 3));
+            handle_timeline_input(&mut st, &mouse(end.x, false, false, true), ruler_rect(), g);
+        }
+    }
+
+    #[test]
+    fn horizontal_box_move_copy_and_paste_follow_the_same_cells() {
+        let _prefs = crate::isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = ruler_state();
+        let g = grid_rect();
+        st.viewport.origin = g.min;
+        st.viewport.horizontal_ratio = 0.05;
+        st.doc.place_note(60, 1, Note::new(0, 45));
+        st.doc.place_note(63, 2, Note::new(1, 47));
+        let drag = |st: &mut EditorState, from: (i64, i64), to: (i64, i64)| {
+            for (cell, press, release) in [(from, true, false), (to, false, false), (to, false, true)] {
+                let p = st.viewport.cell_rect(cell.0, cell.1).center();
+                handle_grid_input(st, &mouse_xy(p.x, p.y, press, !release, release), g);
+                st.flush(&ctx);
+            }
+        };
+        drag(&mut st, (59, 1), (64, 2));
+        assert_eq!(st.doc.selection.len(), 2);
+        drag(&mut st, (60, 1), (72, 1));
+        assert!(st.doc.selection.contains(72, 1));
+        assert!(st.doc.selection.contains(75, 2));
+        st.doc.copy_selection();
+        let target = st.viewport.cell_rect(90, 1).center();
+        st.doc.paste(st.viewport.x_tick(target.x), st.viewport.y_layer(target.y));
+        assert!(st.doc.selection.contains(90, 1));
+        assert!(st.doc.selection.contains(93, 2));
+    }
+
+    #[test]
+    fn horizontal_geometry_matches_ruler_grid_and_follow() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = ruler_state();
+        for ratio in [1.0, 0.5, 0.25, 0.1, 0.05, 0.01] {
+            let vp = &mut st.viewport;
+            vp.horizontal_ratio = ratio;
+            vp.set_view_tick(4.375);
+            vp.set_view_layer(0.25);
+            vp.note_offset = 0.0;
+            let rect = vp.cell_rect(10, 2);
+            assert_eq!(rect.height(), 32.0);
+            assert!((rect.width() - 32.0 * ratio).abs() < 1e-4);
+            assert_eq!(vp.cell_at(rect.center()), Some((10, 2)));
+            assert!((ruler_tick(vp, rect.center().x) - 10.5).abs() < 1e-4);
+            vp.follow_marker(2000.25, 2, false);
+            let x = vp.tick_x(2000) + 0.25 * vp.cell_width();
+            assert!((x - 160.0).abs() <= vp.cell_width());
+            assert_eq!(vp.cell_at(vp.cell_rect(2000, 2).center()), Some((2000, 2)));
+            assert_eq!(vp.view_layer(), 0.25);
+        }
+    }
+
+    #[test]
+    fn horizontal_follow_dense_song() {
+        let _prefs = crate::isolate_prefs();
+        let mut state = ruler_state();
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let vp = &mut state.viewport;
+        vp.size = Vec2::new(1600.0, 960.0);
+        vp.horizontal_ratio = 0.01;
+        let rect = Rect::from_min_size(vp.origin, vp.size);
+        let period = if std::env::var_os("NBS_ZOOM_ALTERNATE").is_some() { 1 } else { 32 };
+        for t in 0..5600 {
+            for l in 0..30 {
+                state.doc.song.set(t, l, Note::new(((t / period + l) % 16) as u8, 45));
+            }
+        }
+        let frames = if std::env::var_os("NBS_ZOOM_BENCH").is_some() { 100 } else { 3 };
+        let mut times = Vec::new();
+        for frame in 0..frames {
+            state.viewport.follow_marker(2600.0 + frame as f64 * 0.35, 2, false);
+            let start = std::time::Instant::now();
+            let out = crate::test_frame(&ctx, Default::default(), |ui| {
+                draw_grid(&mut state, ui, rect);
+            });
+            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+            if frame > 0 { times.push(start.elapsed().as_secs_f64() * 1000.0); }
+            assert!(state.interaction.visible_notes >= 150_000);
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!("150k visible draw + tessellate median {:.2}ms p95 {:.2}ms",
+            times[times.len()/2], times[times.len()*95/100]);
+    }
+
+    #[test]
     fn overview_merges_notes_in_one_pixel_and_preserves_selection() {
         let _prefs = crate::isolate_prefs();
         let mut state = ruler_state();
         state.viewport.scale = 0.01;
-        let mut blocks = OverviewBlocks::default();
+        let mut blocks = OverviewBlocks { size: state.viewport.cell_size(), ..Default::default() };
         let note = Note::new(0, 45);
         for tick in 0..4 {
             let at = state.viewport.cell_rect(tick, 0).min;

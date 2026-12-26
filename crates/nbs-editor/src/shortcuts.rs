@@ -253,17 +253,34 @@ pub fn collect_shortcuts(state: &EditorState, ctx: &Context) -> Vec<Command> {
         if p(Key::Minus) {
             out.push(zoom_down.clone());
         }
+        let vp = &state.viewport;
+        let pointer = i.pointer.hover_pos().map(|p| p - vp.origin);
+        let on_canvas = pointer.filter(|d| !state.player && !over_piano
+            && d.x >= 0.0 && d.x < vp.size.x && d.y >= -crate::viewport::timeline_band()
+            && d.y < vp.size.y);
         let mut steps = 0.0;
+        let mut time_steps = 0.0;
         let mut direct = false;
         for event in &i.events {
             match event {
-                Event::MouseWheel { unit, delta, source, modifiers, .. }
-                    if ctrl || modifiers.ctrl || modifiers.command =>
-                {
-                    steps += match unit {
+                Event::MouseWheel { unit, delta, source, modifiers, .. } => {
+                    let control = ctrl || modifiers.ctrl || modifiers.command;
+                    let shifted = shift || modifiers.shift;
+                    let time_only = on_canvas.is_some_and(|d| {
+                        (control && shifted) || (d.y < 0.0 && !control && !shifted && !modifiers.alt)
+                    });
+                    if !control && !time_only { continue; }
+                    let amount = match unit {
                         egui::MouseWheelUnit::Point => delta.y / 40.0,
                         egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => delta.y,
                     };
+                    if time_only {
+                        if !crate::grid::canvas_blocked(state) && !i.pointer.any_down() {
+                            time_steps += amount * if control { 2.0 } else { 1.0 };
+                        }
+                    } else {
+                        steps += amount;
+                    }
                     direct |= *source == egui::MouseWheelSource::Trackpad
                         || matches!(unit, egui::MouseWheelUnit::Point);
                 }
@@ -274,7 +291,9 @@ pub fn collect_shortcuts(state: &EditorState, ctx: &Context) -> Vec<Command> {
                 _ => {}
             }
         }
-        if steps.is_finite() && steps != 0.0 {
+        if let Some(pos) = on_canvas.filter(|_| time_steps != 0.0 && time_steps.is_finite()) {
+            out.push(Command::TimeZoom { steps: time_steps, direct, x: pos.x });
+        } else if steps.is_finite() && steps != 0.0 {
             if over_piano {
                 out.push(if steps > 0.0 { zoom_up } else { zoom_down });
             } else {
@@ -442,6 +461,12 @@ pub fn shortcut_help() -> Vec<(&'static str, &'static str)> {
             "Ctrl + 单击",
             "Add a single note to the selection",
             "单点加选",
+        ),
+        (
+            "Ruler wheel / Ctrl+Shift+wheel",
+            "标尺滚轮 / Ctrl+Shift+滚轮",
+            "Compress or restore the time axis",
+            "压缩或恢复时间轴宽度",
         ),
         (
             "Ctrl + wheel",

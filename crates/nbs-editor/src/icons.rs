@@ -138,7 +138,7 @@ pub mod piano_frame {
 }
 
 /// 原版 `draw_block` 里 `(use_colors, use_shapes)` 选出的那套方块精灵。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockSet {
     /// `spr_block_color`
     Color,
@@ -162,6 +162,23 @@ pub fn block_frame(instrument: usize, first_custom: usize) -> usize {
         (instrument - first_custom) % CUSTOM_FRAMES + first_custom
     } else {
         instrument
+    }
+}
+
+/// 当前格子尺寸下的图集模板。方格用一片，窄格保留左右边缘。
+pub(crate) struct BlockSlices {
+    slices: Vec<[(Rect, Rect); 3]>,
+    pub texture: egui::TextureId,
+    pub parts: usize,
+}
+
+impl BlockSlices {
+    pub fn append(&self, mesh: &mut egui::Mesh, at: Pos2, frame: usize, opacity: f32) {
+        let tint = alpha_tint(opacity);
+        let parts = &self.slices[frame.min(self.slices.len() - 1)];
+        for &(dst, uv) in &parts[..self.parts] {
+            mesh.add_rect_with_uv(dst.translate(at.to_vec2()), uv, tint);
+        }
     }
 }
 
@@ -1045,13 +1062,42 @@ impl Bank {
 
     /// 原版 `draw_block` 的方块精灵：`draw_sprite_ext(sprite, frame, xx, yy, 1, 1, 0, -1, alpha)`。
     /// 颜色不染色（-1），只按 `alpha` 乘透明度；帧号就是乐器在列表里的下标。
-    pub fn block(&self, p: &egui::Painter, at: Pos2, set: BlockSet, frame: usize, size: Vec2, alpha: f32) {
-        let strip = match set {
+    fn block_strip(&self, set: BlockSet) -> &Strip {
+        match set {
             BlockSet::Color => &self.block_color,
             BlockSet::ColorShape => &self.block_color_shape,
             BlockSet::Shape => &self.block_shape,
             BlockSet::Plain => &self.block,
-        };
+        }
+    }
+
+    pub(crate) fn block_texture(&self, set: BlockSet) -> egui::TextureId {
+        self.block_strip(set).tex.id()
+    }
+
+    pub(crate) fn block_slices(&self, set: BlockSet, size: Vec2) -> BlockSlices {
+        let strip = self.block_strip(set);
+        let parts = if size.x < size.y { 3 } else { 1 };
+        let edge = (size.y * 3.0 / 32.0).min(size.x * 0.25);
+        let xs = [0.0, edge, size.x - edge, size.x];
+        let us = [0.0, 3.0 / 32.0, 29.0 / 32.0, 1.0];
+        let slices = (0..strip.count).map(|frame| {
+            let u = |i: usize| (frame as f32 + us[i]) / strip.count as f32;
+            if parts == 1 {
+                let dst = Rect::from_min_size(Pos2::ZERO, size);
+                let uv = Rect::from_min_max(pos2(u(0), 0.0), pos2(u(3), 1.0));
+                return [(dst, uv); 3];
+            }
+            std::array::from_fn(|i| (
+                Rect::from_min_max(pos2(xs[i], 0.0), pos2(xs[i + 1], size.y)),
+                Rect::from_min_max(pos2(u(i), 0.0), pos2(u(i + 1), 1.0)),
+            ))
+        }).collect();
+        BlockSlices { slices, texture: strip.tex.id(), parts }
+    }
+
+    pub fn block(&self, p: &egui::Painter, at: Pos2, set: BlockSet, frame: usize, size: Vec2, alpha: f32) {
+        let strip = self.block_strip(set);
         strip.blit(p, at, frame, size, alpha_tint(alpha));
     }
 
@@ -1063,6 +1109,13 @@ impl Bank {
     /// 原版 `draw_sprite_ext(spr_instrumenticons, index, xx + 16, yy + 16, 1, 1, 0, -1, alpha)`。
     pub fn instrument_glyph(&self, p: &egui::Painter, at: Pos2, index: usize, size: Vec2, alpha: f32) {
         self.instrumenticons.blit(p, at, index, size, alpha_tint(alpha));
+    }
+
+    pub(crate) fn compressed_custom_glyph(
+        &self, p: &egui::Painter, at: Pos2, index: usize, name: &str, side: f32, alpha: f32,
+    ) {
+        let first = nbs_core::model::FIRST_CUSTOM_INDEX as usize;
+        self.draw_custom_glyph(p, at, index - first, first, name, Vec2::splat(side), alpha, side / 16.0);
     }
 
     /// 原版 `draw_icon_customins(..., large = true)` 里自定义乐器的方块图标：
@@ -1079,6 +1132,20 @@ impl Bank {
         size: Vec2,
         alpha: f32,
     ) {
+        self.draw_custom_glyph(p, at, ins, first_custom, name, size, alpha, 1.0);
+    }
+
+    fn draw_custom_glyph(
+        &self,
+        p: &egui::Painter,
+        at: Pos2,
+        ins: usize,
+        first_custom: usize,
+        name: &str,
+        size: Vec2,
+        alpha: f32,
+        scale: f32,
+    ) {
         let display = (ins + 1) % 100;
         let c1 = hsv(((ins * 16) % 256) as u8, 192, 255);
         let c2 = hsv(((ins * 16) % 256) as u8, 255, 128);
@@ -1086,15 +1153,15 @@ impl Bank {
         // 原版对这两个事件乐器不画两位数字，改画一套专属角标（帧 0 = 速度调节器、1 = 消音器），
         // 同样是「先染 color2 偏 1px、再不染」的两层阴影写法。
         if let Some(event) = event_label_frame(name) {
-            let esize = Vec2::new(self.tempo_label_mc.fw, self.tempo_label_mc.fh);
-            self.tempo_label_mc.blit(p, at + Vec2::new(3.0, 3.0), event, esize, multiply(c2, alpha));
-            self.tempo_label_mc.blit(p, at + Vec2::new(2.0, 2.0), event, esize, alpha_tint(alpha));
+            let esize = Vec2::new(self.tempo_label_mc.fw, self.tempo_label_mc.fh) * scale;
+            self.tempo_label_mc.blit(p, at + Vec2::new(3.0, 3.0) * scale, event, esize, multiply(c2, alpha));
+            self.tempo_label_mc.blit(p, at + Vec2::new(2.0, 2.0) * scale, event, esize, alpha_tint(alpha));
             return;
         }
-        let dsize = Vec2::new(self.numbers_mc.fw, self.numbers_mc.fh);
+        let dsize = Vec2::new(self.numbers_mc.fw, self.numbers_mc.fh) * scale;
         for (d, dx) in [(display / 10, 3.0), (display % 10, 9.0)] {
-            self.numbers_mc.blit(p, at + Vec2::new(dx, 5.0), d, dsize, multiply(c2, alpha));
-            self.numbers_mc.blit(p, at + Vec2::new(dx - 1.0, 4.0), d, dsize, alpha_tint(alpha));
+            self.numbers_mc.blit(p, at + Vec2::new(dx, 5.0) * scale, d, dsize, multiply(c2, alpha));
+            self.numbers_mc.blit(p, at + Vec2::new(dx - 1.0, 4.0) * scale, d, dsize, alpha_tint(alpha));
         }
     }
 
@@ -1312,7 +1379,7 @@ impl Bank {
 }
 
 /// 原版 `draw_sprite_ext(..., -1, alpha)`：不染色，只乘透明度。
-fn alpha_tint(alpha: f32) -> Color32 {
+pub(crate) fn alpha_tint(alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
 }
 

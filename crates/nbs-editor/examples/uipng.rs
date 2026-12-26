@@ -27,6 +27,7 @@
 //! `NBS_UIPNG_REFERENCE=<音频路径>` 先按 文件→导入→参考音频…… 那条路加载参考音频再渲染，
 //! 不设置就是空载状态（参考音频行只在加载之后才出现）。
 //! `NBS_UIPNG_ZOOM=<倍>` 设界面缩放档（走 prefs，下一帧换算成 viewport.scale）；
+//! `NBS_UIPNG_TIME_RATIO=<倍>`：时间轴宽度比例（0.01 至 1）。
 //! `NBS_UIPNG_PANEL=<px>` 设图层栏宽度（#108：侧栏横轴不跟缩放，只能拖）；
 //! `NBS_UIPNG_SELECT=1` 把第一个音符摘进浮动选区（宏条只在有选区时出现）。
 //! `NBS_UIPNG_PIANO=<倍>` 设琴键栏独立缩放（`prefs.piano_scale`）；
@@ -168,6 +169,9 @@ fn main() -> Result<(), String> {
     };
 
     let mut state = EditorState::new();
+    if let Ok(value) = std::env::var("NBS_UIPNG_TIME_RATIO") {
+        state.viewport.horizontal_ratio = value.parse::<f32>().unwrap_or(1.0).clamp(0.01, 1.0);
+    }
     if !song.is_empty() && song != "-" {
         state.doc.replace_song(
             nbs_core::nbs::load(Path::new(&song)).map_err(|e| format!("载入 {song} 失败: {e}"))?,

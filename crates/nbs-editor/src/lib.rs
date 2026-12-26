@@ -986,22 +986,18 @@ mod gui_window_tests {
         song.set(2, 1, nbs_core::model::Note::new(0, 48));
         state.doc.replace_song(song);
 
-        // egui 0.31 的精灵是 4 顶点 Mesh quad：按顶点包围盒中心对上格子。
+        // 批量绘制时同一 Mesh 含多个方块。逐个取两三角形组成的精灵，按中心对上格子。
         fn mesh_bboxes(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
             match shape {
                 egui::Shape::Vec(v) => v.iter().for_each(|s| mesh_bboxes(s, out)),
                 egui::Shape::Mesh(m) => {
-                    let (mut mn, mut mx) = (
-                        egui::pos2(f32::MAX, f32::MAX),
-                        egui::pos2(f32::MIN, f32::MIN),
-                    );
-                    for v in &m.vertices {
-                        mn.x = mn.x.min(v.pos.x);
-                        mn.y = mn.y.min(v.pos.y);
-                        mx.x = mx.x.max(v.pos.x);
-                        mx.y = mx.y.max(v.pos.y);
+                    for quad in m.indices.chunks_exact(6) {
+                        let mut bounds = egui::Rect::NOTHING;
+                        for &index in quad {
+                            bounds.extend_with(m.vertices[index as usize].pos);
+                        }
+                        out.push(bounds);
                     }
-                    out.push(egui::Rect::from_min_max(mn, mx));
                 }
                 _ => {}
             }
@@ -1211,6 +1207,105 @@ mod gui_window_tests {
                 .any(|&(_, c)| c == blue || c == red),
             "松手后不再有选择框"
         );
+    }
+
+    #[test]
+    fn ctrl_wheel_on_ruler_anchors_pointer_time_and_top_visible_layer() {
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        state.theme.apply(&ctx);
+        state.window = None;
+        state.doc.song.set(999, 9, nbs_core::model::Note::new(0, 45));
+        frame_out(&mut state, &ctx, base_input());
+        state.viewport.horizontal_ratio = 0.5;
+        state.viewport.set_view_tick(50.25);
+        state.viewport.set_view_layer(3.5);
+        let pos = state.viewport.origin + egui::vec2(128.0, -16.0);
+        for delta in [1.0, -1.0] {
+            let mut input = base_input();
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, delta),
+                source: egui::MouseWheelSource::Wheel,
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::CTRL,
+            });
+            frame_out(&mut state, &ctx, input);
+            for _ in 0..12 {
+                frame_out(&mut state, &ctx, base_input());
+                let vp = &state.viewport;
+                assert_eq!(vp.view_layer(), 3.5);
+                assert_eq!(vp.horizontal_ratio, 0.5);
+                assert!((vp.view_tick() + 128.0 / vp.cell_width() as f64 - 58.25).abs() < 1e-4);
+            }
+            assert!((state.viewport.scale - if delta > 0.0 { 1.1 } else { 1.0 }).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn horizontal_wheel_and_fit_controls_keep_rows_and_song_unchanged() {
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        state.theme.apply(&ctx);
+        state.window = None;
+        state.doc.song.set(999, 9, nbs_core::model::Note::new(0, 45));
+        let rev = state.doc.song.rev;
+        frame_out(&mut state, &ctx, base_input());
+        state.viewport.set_view_tick(50.25);
+        state.viewport.set_view_layer(3.5);
+        let origin = state.viewport.origin;
+        let row = state.viewport.layer_y(5);
+        let wheel = |st: &mut EditorState, y, modifiers, delta| {
+            let mut input = base_input();
+            input.events.push(egui::Event::PointerMoved(origin + egui::vec2(128.0, y)));
+            input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, delta),
+                source: egui::MouseWheelSource::Trackpad, phase: egui::TouchPhase::Move,
+                modifiers,
+            });
+            frame_out(st, &ctx, input);
+        };
+        wheel(&mut state, -10.0, egui::Modifiers::NONE, -40.0);
+        assert!((state.viewport.cell_width() - 32.0 / 1.1).abs() < 1e-4);
+        let anchor = |s: &EditorState| s.viewport.view_tick() + 128.0 / s.viewport.cell_width() as f64;
+        assert!((anchor(&state) - 54.25).abs() < 1e-4);
+        wheel(&mut state, 48.0, egui::Modifiers::CTRL | egui::Modifiers::SHIFT, -40.0);
+        assert!((state.viewport.horizontal_ratio - 1.1_f32.powi(-3)).abs() < 1e-5);
+        assert!((anchor(&state) - 54.25).abs() < 1e-4);
+        assert_eq!(state.viewport.layer_y(5), row);
+        assert_eq!(state.viewport.scale, 1.0);
+        let ratio = state.viewport.horizontal_ratio;
+        wheel(&mut state, 48.0, egui::Modifiers::CTRL, 40.0);
+        assert_eq!(state.viewport.horizontal_ratio, ratio);
+        assert_eq!(state.viewport.scale, 1.1);
+        let y_before_fit = state.viewport.view_layer();
+        let y = state.piano_rect.unwrap().max.y + 12.0;
+        let click = |st: &mut EditorState, x| {
+            let pos = egui::pos2(x, y);
+            for pressed in [true, false] {
+                let mut input = base_input();
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                });
+                frame_out(st, &ctx, input);
+            }
+        };
+        click(&mut state, 1217.0);
+        for _ in 0..12 { frame_out(&mut state, &ctx, base_input()); }
+        assert!(state.viewport.columns() >= 1000);
+        assert_eq!(state.viewport.view_tick(), 0.0);
+        assert_eq!(state.viewport.view_layer(), y_before_fit);
+        assert_eq!(state.viewport.scale, 1.1);
+        click(&mut state, 1140.0);
+        click(&mut state, 1140.0);
+        for _ in 0..12 { frame_out(&mut state, &ctx, base_input()); }
+        assert_eq!(state.viewport.horizontal_ratio, 1.0);
+        assert_eq!(state.doc.song.rev, rev);
+        assert_eq!(state.doc.song.total_blocks, 1);
     }
 
     #[test]

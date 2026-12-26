@@ -1291,6 +1291,7 @@ pub struct EditorState {
     pub song_backup_path: Option<PathBuf>,
     pub viewport: Viewport,
     pub(crate) zoom: crate::zoom::CanvasZoom,
+    pub(crate) canvas_cache: crate::grid::CanvasCache,
     /// 原版 `hires`（`control_create.gml:110`：`window_scale > 1.25`，绝对倍率含
     /// DPI）：Fluent 主题的画布精灵换 4 倍源图。每帧随 `apply_ui_scale` 更新。
     pub canvas_hires: bool,
@@ -1796,6 +1797,7 @@ impl EditorState {
             song_backup_path: None,
             viewport,
             zoom: Default::default(),
+            canvas_cache: Default::default(),
             canvas_hires: false,
             hide_note_text: false,
             interaction: Interaction::default(),
@@ -2311,6 +2313,7 @@ impl EditorState {
     /// 台前这一首被整份换掉了（新建 / 载入 / 导入）：换一个新的缓存身份。
     /// 替掉原来散在五处的 `state.song_session += 1`。
     pub fn reissue_session(&mut self) {
+        self.canvas_cache = Default::default();
         if let Some(session) = self.store.reissue_session() {
             self.song_session = session;
         }
@@ -2323,6 +2326,7 @@ impl EditorState {
     /// （特效时间轴 + 事件表实测 4.0 + 1.5 MiB/首）。理由与代价见
     /// `.work/songtabs-20261123/正式方案.md` 3.2 / 3.4（用户要求 #131）。
     fn invalidate_derived_caches(&mut self) {
+        self.canvas_cache = Default::default();
         // u64::MAX 撞不上：`rev` 只会从当前值往上加，加不到 2^64。
         self.audio_rev = u64::MAX;
         self.compat_rev = u64::MAX;

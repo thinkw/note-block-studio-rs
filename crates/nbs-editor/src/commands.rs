@@ -110,6 +110,7 @@ pub enum Command {
     WindowScaleDown,
     /// 高精度滚轮可传入小数步长，触控板直接跟随手势。
     CanvasZoom { steps: f32, direct: bool },
+    TimeZoom { steps: f32, direct: bool, x: f32 },
     /// 端口自加（用户要求）：琴键面板独立缩放档位，指针悬停在琴键面板上时
     /// Ctrl+滚轮 / Ctrl+± 改 `piano_scale`，不影响其他面板。
     PianoScaleUp,
@@ -1080,6 +1081,7 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
             (EditMode::Pitch, 6) => state.doc.selection_change(SelProp::Pitch, 0, false),
             _ => {}
         },
+        Command::TimeZoom { steps, direct, x } => state.zoom_time(ctx, steps, direct, x),
         Command::CanvasZoom { steps, direct } => state.zoom_by(ctx, steps, direct),
         Command::WindowScaleUp => state.zoom_by(ctx, 1.0, false),
         Command::WindowScaleDown => state.zoom_by(ctx, -1.0, false),

@@ -72,7 +72,7 @@ pub fn show_status_bar(state: &mut EditorState, ui: &mut Ui) {
     }
 
     let right = area.right() - if crate::app::piano_forced_by_fx(state) { 4.0 } else { TOGGLE_W + 8.0 };
-    let end = if state.player { right } else { right - 132.0 };
+    let end = if state.player { right } else { right - 286.0 };
     let fields = p.with_clip_rect(area.intersect(Rect::from_min_max(area.min, pos2(end - 4.0, area.bottom()))));
     let mut f = Fields { p: &fields, th: &th, x: area.min.x + 4.0, y: area.min.y + TEXT_Y };
     let cur = &state.current;
@@ -131,7 +131,21 @@ pub fn show_status_bar(state: &mut EditorState, ui: &mut Ui) {
     // 特效把琴键栏钉死期间（舞台独占、方块排按键对齐）这个开关点了没反应，
     // 整条收起来、消息回到右边缘，关掉特效才放回来（用户要求）。
     if !state.player {
-        zoom_controls(state, ui, pos2(end, area.top() + 2.0));
+        let at = pos2(end, area.top() + 2.0);
+        let enabled = !crate::grid::canvas_blocked(state);
+        let pct = state.horizontal_target() * 100.0;
+        let label = if pct < 10.0 { format!("↔ {pct:.1}%") } else { format!("↔ {pct:.0}%") };
+        let ratio = ui.put(Rect::from_min_size(at, vec2(74.0, 20.0)), egui::Button::new(label))
+            .on_hover_text(tr("Time axis · Double-click to restore 100%", "横向压缩 · 双击恢复 100%"));
+        // 快速点完「适应曲宽」再双击倍率，egui 可能把第二次点击计为三击。
+        if enabled && (ratio.double_clicked() || ratio.triple_clicked()) {
+            state.set_horizontal(ui.ctx(), 1.0, false, state.viewport.size.x * 0.5);
+        }
+        let fit = Rect::from_min_size(at + vec2(78.0, 0.0), vec2(70.0, 20.0));
+        if ui.put(fit, egui::Button::new(tr("Fit width", "适应曲宽"))).clicked() && enabled {
+            state.fit_width(ui.ctx());
+        }
+        zoom_controls(state, ui, at + vec2(154.0, 0.0));
     }
     let p = ui.painter().clone();
     let forced = crate::app::piano_forced_by_fx(state);

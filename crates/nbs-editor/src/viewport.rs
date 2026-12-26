@@ -66,6 +66,8 @@ pub struct Viewport {
     /// 网格缩放倍率：原版 `window_scale` 相对系统 DPI 的比值（出厂恒 1）。
     /// 只作用于画布（格距、标尺带、图层面板），chrome 不缩放。
     pub scale: f32,
+    /// 时间轴相对行高的压缩比例，独立于歌曲数据。
+    pub horizontal_ratio: f32,
 }
 
 impl Default for Viewport {
@@ -79,6 +81,7 @@ impl Default for Viewport {
             size: egui::vec2(800.0, 400.0),
             note_offset: 0.0,
             scale: 1.0,
+            horizontal_ratio: 1.0,
         }
     }
 }
@@ -87,6 +90,14 @@ impl Viewport {
     /// 每格像素：原版 32 × 缩放。
     pub fn cell(&self) -> f32 {
         BASE_CELL * self.scale
+    }
+
+    pub fn cell_width(&self) -> f32 {
+        BASE_CELL * (self.scale * self.horizontal_ratio).max(0.01)
+    }
+
+    pub fn cell_size(&self) -> Vec2 {
+        Vec2::new(self.cell_width(), self.cell())
     }
 
     /// 画布内的原版像素 → 屏幕像素的换算系数（就是 [`Self::scale`] 的别名，
@@ -135,7 +146,7 @@ impl Viewport {
 
     /// 可见列数（多算 1 列给平滑滚动留余量）。
     pub fn columns(&self) -> u32 {
-        (self.size.x / self.cell()).ceil() as u32 + 1
+        (self.size.x / self.cell_width()).ceil() as u32 + 1
     }
 
     pub fn rows(&self) -> u32 {
@@ -143,7 +154,7 @@ impl Viewport {
     }
 
     pub fn tick_x(&self, tick: i64) -> f32 {
-        let c = self.cell();
+        let c = self.cell_width();
         self.origin.x + (tick - self.start_tick as i64) as f32 * c - self.sub_tick * c
             - self.note_offset
     }
@@ -155,7 +166,7 @@ impl Viewport {
 
     /// 屏幕 x → 刻号。必须先加完亚格再 `floor`，否则半格偏移会让整列错一位。
     pub fn x_tick(&self, x: f32) -> i64 {
-        let c = self.cell() as f64;
+        let c = self.cell_width() as f64;
         (self.view_tick() + ((x as f64 + self.note_offset as f64 - self.origin.x as f64) / c)).floor()
             as i64
     }
@@ -181,7 +192,7 @@ impl Viewport {
     pub fn cell_rect(&self, tick: i64, layer: i64) -> Rect {
         let x = self.tick_x(tick);
         let y = self.layer_y(layer);
-        Rect::from_min_size(Pos2::new(x, y), Vec2::splat(self.cell()))
+        Rect::from_min_size(Pos2::new(x, y), self.cell_size())
     }
 
     /// 可见范围（半开区间），供 `Song::notes_in_view` 使用。
@@ -212,7 +223,7 @@ impl Viewport {
             return false;
         }
         // 用完整可见的格数（同 follow_marker），带余量的 columns() 会晚一列才判定为看不见。
-        let cols = (self.size.x / self.cell()).floor().max(1.0) as i64;
+        let cols = (self.size.x / self.cell_width()).floor().max(1.0) as i64;
         let rows = (self.size.y / self.cell()).floor().max(1.0) as i64;
         let before = (self.start_tick, self.start_layer);
         let fit = |start: u32, lo: u32, hi: u32, span_view: i64| -> u32 {
@@ -252,7 +263,7 @@ impl Viewport {
     pub fn follow_marker(&mut self, marker: f64, mode: u8, backward: bool) {
         // 原版用的是 `totalcols`（完整可见的列数）；`columns()` 为平滑滚动多算了 1 列，
         // 用它翻页会晚一列触发、居中也会偏一列。
-        let cols = (self.size.x / self.cell()).floor().max(1.0) as f64;
+        let cols = (self.size.x / self.cell_width()).floor().max(1.0) as f64;
         let m = marker.max(0.0);
         if mode == 1 {
             let start = self.view_tick();
@@ -272,7 +283,7 @@ impl Viewport {
             // 逻辑像素（画布再整体缩放到屏幕）；这里保留小数，播放头才能按帧连续走。代价是
             // 网格线落点变成亚像素，由 `grid.rs` 画竖线时统一吸附到物理像素格子上。
             self.note_offset = if mode == 2 {
-                (target.fract() * self.cell() as f64) as f32
+                (target.fract() * self.cell_width() as f64) as f32
             } else {
                 0.0
             };
