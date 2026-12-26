@@ -1,8 +1,6 @@
 //! 底部状态栏：字段顺序、推进量、分隔线位置全部照原版 `control_draw.gml` 2040-2159。
 //!
-//! 原版右端那一列是 MIDI 设备名（`rw - 6` 右对齐，没设备时写「无 MIDI 设备」）。
-//! 实时 MIDI 输入我们还没有，那一列整列不画；状态栏消息（「已复制 3 个音符」这类）
-//! 借用这个位置显示，这样左边每一格都还落在原版坐标上。
+//! 操作提示独立绘制在状态栏上方，不占用状态栏字段和按钮的位置。
 
 use egui::{pos2, vec2, Align2, Color32, Painter, Rect, Sense, Stroke, StrokeKind, Ui};
 
@@ -73,7 +71,10 @@ pub fn show_status_bar(state: &mut EditorState, ui: &mut Ui) {
         );
     }
 
-    let mut f = Fields { p: &p, th: &th, x: area.min.x + 4.0, y: area.min.y + TEXT_Y };
+    let right = area.right() - if crate::app::piano_forced_by_fx(state) { 4.0 } else { TOGGLE_W + 8.0 };
+    let end = if state.player { right } else { right - 132.0 };
+    let fields = p.with_clip_rect(area.intersect(Rect::from_min_max(area.min, pos2(end - 4.0, area.bottom()))));
+    let mut f = Fields { p: &fields, th: &th, x: area.min.x + 4.0, y: area.min.y + TEXT_Y };
     let cur = &state.current;
     f.text(th.text, format!("{}{}", tr("Instrument: ", "音色: "), instrument_label(state, cur.instrument)), 180.0);
     f.text(th.text, format!("{}{}", tr("Key: ", "音: "), key_name(state, cur.key)), 75.0);
@@ -129,6 +130,9 @@ pub fn show_status_bar(state: &mut EditorState, ui: &mut Ui) {
     // （实时 MIDI 未接，消息借用该位置显示），开关占最右一段、消息向左让位。
     // 特效把琴键栏钉死期间（舞台独占、方块排按键对齐）这个开关点了没反应，
     // 整条收起来、消息回到右边缘，关掉特效才放回来（用户要求）。
+    if !state.player {
+        zoom_controls(state, ui, pos2(end, area.top() + 2.0));
+    }
     let p = ui.painter().clone();
     let forced = crate::app::piano_forced_by_fx(state);
     if !forced {
@@ -164,17 +168,55 @@ pub fn show_status_bar(state: &mut EditorState, ui: &mut Ui) {
             fg,
         );
     }
-    let msg_right = area.max.x - if forced { 8.0 } else { TOGGLE_W + 12.0 };
+}
 
-    if let Some(msg) = state.active_message() {
-        p.text(
-            pos2(msg_right, area.min.y + TEXT_Y),
-            Align2::RIGHT_TOP,
-            msg.to_string(),
-            main_font(),
-            th.accent,
-        );
+const FADE_IN: f32 = 0.1;
+const HOLD_END: f32 = FADE_IN + 1.5;
+const FADE_OUT: f32 = 0.25;
+
+pub(crate) fn message_opacity(age: f32, initial: f32) -> f32 {
+    let rise = initial + (1.0 - initial) * (age / FADE_IN).min(1.0);
+    rise.min(1.0 - (age - HOLD_END) / FADE_OUT).clamp(0.0, 1.0)
+}
+
+/// 仅向独立图层提交图元，不注册 Area 或控件，鼠标仍由下方的琴键、画布接收。
+pub(crate) fn paint_message(state: &EditorState, ctx: &egui::Context, bar: Rect) {
+    let Some((text, sent)) = &state.message else { return };
+    let age = sent.elapsed().as_secs_f32();
+    if age >= HOLD_END + FADE_OUT || text.is_empty() {
+        return;
     }
+    if age < FADE_IN || age >= HOLD_END {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(HOLD_END - age));
+    }
+
+    let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("operation_message"));
+    let mut p = ctx.layer_painter(layer);
+    p.set_opacity(message_opacity(age, state.message_start_opacity));
+    let th = &state.theme;
+    let dark = th.kind == ThemeKind::Dark || (th.kind == ThemeKind::Fluent && th.fdark);
+    let bg = if dark { Color32::from_gray(45) } else { th.panel };
+    let ink = if dark { th.accent(6) } else { th.accent };
+    let edge = if dark { Color32::WHITE } else { th.text };
+    let pad = vec2(12.0, 8.0);
+    let width = (bar.width() - 48.0).clamp(1.0, 400.0);
+    let mut job = egui::text::LayoutJob::simple(text.clone(), main_font(), ink, width);
+    job.wrap.max_rows = 3;
+    let label = p.layout_job(job);
+    let max = bar.right_top() - vec2(12.0, 12.0);
+    let rect = Rect::from_min_max(max - label.size() - pad * 2.0, max);
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 2],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_black_alpha(48),
+    };
+    p.add(shadow.as_shape(rect, 6));
+    p.rect_filled(rect, 6, bg.gamma_multiply(0.95));
+    p.rect_stroke(rect, 6, Stroke::new(1.0, edge.gamma_multiply(0.14)), StrokeKind::Inside);
+    p.galley(rect.min + pad, label, ink);
 }
 
 /// 原版 `get_keyname(key, 1)`：状态栏永远带八度。
@@ -220,4 +262,97 @@ fn autosave_in(state: &EditorState) -> Option<u32> {
     }
     let left = mins * 60.0 - state.last_autosave.elapsed().as_secs_f64();
     Some((left / 60.0).ceil().max(0.0) as u32)
+}
+
+fn zoom_controls(state: &mut EditorState, ui: &mut Ui, at: egui::Pos2) {
+    let rect = Rect::from_min_size(at, vec2(58.0, 20.0));
+    let ctx = ui.ctx().clone();
+    let pct = state.canvas_target(ctx.native_pixels_per_point().unwrap_or(1.0)) * 100.0;
+    let enabled = !state.menubar_open && state.window.is_none() && state.context_menu.is_none();
+    if let Some(mut input) = state.zoom.input.take() {
+        let id = ui.scope_id().with("canvas_percent");
+        let response = ui.put(rect, egui::TextEdit::singleline(&mut input).id(id)
+            .align(Align2::CENTER_CENTER).char_limit(10));
+        if !enabled || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            response.surrender_focus();
+        } else if response.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Ok(value) = input.trim().trim_end_matches('%').trim().parse::<f32>() {
+                state.set_canvas_zoom(&ctx, value / 100.0, false);
+            }
+            response.surrender_focus();
+        } else {
+            state.zoom.input = Some(input);
+        }
+    } else {
+        let label = if pct < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") };
+        let r = ui.put(rect, egui::Button::new(label))
+            .on_hover_text(tr("Enter zoom (1–400%)", "输入缩放倍率（1%～400%）"));
+        if enabled && r.clicked() {
+            state.zoom.input = Some(String::new());
+            ctx.memory_mut(|m| m.request_focus(ui.scope_id().with("canvas_percent")));
+            ctx.request_repaint();
+        }
+    }
+    let fit = Rect::from_min_size(at + vec2(62.0, 0.0), vec2(70.0, 20.0));
+    if ui.put(fit, egui::Button::new(tr("Fit song", "适应整曲"))).clicked() && enabled {
+        state.fit_song(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn fade_and_replacement_keep_the_current_opacity() {
+        assert_eq!(message_opacity(0.0, 0.0), 0.0);
+        assert_eq!(message_opacity(0.05, 0.0), 0.5);
+        assert_eq!(message_opacity(0.0, 0.5), 0.5);
+        assert_eq!(message_opacity(0.1, 0.0), 1.0);
+        assert_eq!(message_opacity(HOLD_END, 0.0), 1.0);
+        assert_eq!(message_opacity(HOLD_END + 0.125, 1.0), 0.5);
+        assert_eq!(message_opacity(HOLD_END + FADE_OUT, 1.0), 0.0);
+    }
+
+    #[test]
+    fn message_is_above_the_bar_and_clicks_reach_the_widget_below() {
+        let _prefs = crate::isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        let bar = Rect::from_min_max(pos2(0.0, 400.0), pos2(600.0, 424.0));
+        let at = pos2(560.0, 372.0);
+        let mut clicked = false;
+        state.set_message("old action");
+        state.set_message("latest action");
+        for down in [None, Some(true), Some(false)] {
+            state.message.as_mut().unwrap().1 = std::time::Instant::now()
+                - std::time::Duration::from_millis(300);
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(at));
+            if let Some(pressed) = down {
+                input.events.push(egui::Event::PointerButton {
+                    pos: at, pressed, button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let out = crate::test_frame(&ctx, input, |ui| {
+                let button = Rect::from_center_size(at, vec2(80.0, 26.0));
+                clicked |= ui.allocate_rect(button, Sense::click()).clicked();
+                paint_message(&state, &ctx, bar);
+            });
+            let mut labels = 0;
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    assert_ne!(t.galley.text(), "old action");
+                    if t.galley.text() == "latest action" {
+                        labels += 1;
+                        assert!(t.pos.y + t.galley.size().y <= bar.top() - 12.0);
+                        assert!(Rect::from_min_size(t.pos, t.galley.size()).contains(at));
+                    }
+                }
+            }
+            assert_eq!(labels, 1);
+        }
+        assert!(clicked);
+    }
 }

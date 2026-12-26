@@ -1290,6 +1290,7 @@ pub struct EditorState {
     /// 原版台前 `song.song_backup_path`：切标签时与文档一起收装。
     pub song_backup_path: Option<PathBuf>,
     pub viewport: Viewport,
+    pub(crate) zoom: crate::zoom::CanvasZoom,
     /// 原版 `hires`（`control_create.gml:110`：`window_scale > 1.25`，绝对倍率含
     /// DPI）：Fluent 主题的画布精灵换 4 倍源图。每帧随 `apply_ui_scale` 更新。
     pub canvas_hires: bool,
@@ -1324,6 +1325,7 @@ pub struct EditorState {
     pub player: bool,
     pub context_menu: Option<ContextMenu>,
     pub message: Option<(String, Instant)>,
+    pub(crate) message_start_opacity: f32,
     /// 真实音频引擎（无音频设备时自动降级为静音时钟）。
     pub audio: Box<dyn AudioEngine>,
     pub prefs: Preferences,
@@ -1793,6 +1795,7 @@ impl EditorState {
             store,
             song_backup_path: None,
             viewport,
+            zoom: Default::default(),
             canvas_hires: false,
             hide_note_text: false,
             interaction: Interaction::default(),
@@ -1808,6 +1811,7 @@ impl EditorState {
             dialog_return: None,
             context_menu: None,
             message: None,
+            message_start_opacity: 0.0,
             audio,
             prefs,
             fonts_installed: false,
@@ -2480,7 +2484,12 @@ impl EditorState {
     }
 
     pub fn set_message(&mut self, text: impl Into<String>) {
-        self.message = Some((text.into(), Instant::now()));
+        let now = Instant::now();
+        // 替换文本时沿用当前透明度，连续操作不会闪烁。
+        self.message_start_opacity = self.message.as_ref().map_or(0.0, |(_, sent)| {
+            crate::statusbar::message_opacity(now.duration_since(*sent).as_secs_f32(), self.message_start_opacity)
+        });
+        self.message = Some((text.into(), now));
     }
 
     pub fn active_message(&self) -> Option<&str> {
@@ -2542,16 +2551,12 @@ impl EditorState {
     /// 菜单 / 工具栏 / 状态栏 / 钢琴栏保持系统原生尺寸。
     fn apply_ui_scale(&mut self, ctx: &Context) {
         let native = ctx.native_pixels_per_point().unwrap_or(1.0);
-        let effective = self.prefs.effective_scale(native);
-        self.viewport.scale = effective / native;
+        self.advance_canvas_zoom(ctx);
+        let effective = self.viewport.scale * native;
         self.canvas_hires = effective > 1.25;
         self.hide_note_text = self.prefs.hides_note_text(effective);
     }
 
-    /// 原版 `control_draw.gml:736-751`：Ctrl+滚轮 / Ctrl+± 把 `window_scale` 推到
-    /// 下一个（上一个）固定档位，档位表就是那串 `else if` 里的数，两端是 0.5 和 4。
-    /// 网格本身恒 32px，缩放的是整块界面。
-    /// 偏离原版：用户要求下界放开到 10%，低档 0.1–0.4 是自加的（原版止步 0.5）。
     /// 原版 `control_draw.gml:684-704`：翻的是 `sb_sel` 那一根，夹在 `0..=enda`
     /// （纵向 `0..=endb`）之间，播放头不动。
     pub fn scroll_axis(&mut self, op: AxisScroll) {
@@ -2598,23 +2603,6 @@ impl EditorState {
         ));
     }
 
-    pub fn step_window_scale(&mut self, ctx: &Context, up: bool) {
-        let cur = self
-            .prefs
-            .effective_scale(ctx.native_pixels_per_point().unwrap_or(1.0));
-        let Some(next) = step_in_ladder(cur, up) else {
-            return;
-        };
-        self.prefs.window_scale = Some(next);
-        // 原版 `control_draw.gml:666`：`condstr(language = 1, "窗口缩放", "Window scale") + " => " + … + "%"`。
-        self.set_message(format!(
-            "{} => {}%",
-            crate::tr("Window scale", "窗口缩放"),
-            (next * 100.0).round()
-        ));
-    }
-
-    /// 端口自加（用户要求）：琴键面板独立缩放，与 `window_scale` 各走各的档位表。
     pub fn step_piano_scale(&mut self, _ctx: &Context, up: bool) {
         let next = step_in_ladder(self.prefs.piano_scale, up);
         let Some(next) = next else { return };
@@ -2623,17 +2611,6 @@ impl EditorState {
             "{} => {}%",
             crate::tr("Piano scale", "琴键缩放"),
             (next * 100.0).round()
-        ));
-    }
-
-    /// 原版 `control_draw.gml:732-735`：Ctrl+0 回到 `get_default_window_scale()`（= 系统 DPI / 96）。
-    pub fn reset_window_scale(&mut self, ctx: &Context) {
-        self.prefs.window_scale = None;
-        let native = ctx.native_pixels_per_point().unwrap_or(1.0);
-        self.set_message(format!(
-            "{} => {}%",
-            crate::tr("Window scale", "窗口缩放"),
-            (native * 100.0).round()
         ));
     }
 
@@ -3474,7 +3451,7 @@ pub fn song_display_name(song: &nbs_core::model::Song) -> Option<String> {
 }
 
 /// 缩放档位表：原版 `control_draw.gml:736-751` 的 `else if` 链（两端 0.5/4），
-/// 低档 0.1–0.4 是自加偏离（用户要求下界 10%）。窗口与琴键共用同一张表。
+/// 低档 0.1–0.4 是自加偏离（用户要求下界 10%）。仅琴键保留这张表。
 const SCALE_STEPS: [f32; 18] = [
     0.1, 0.2, 0.3, 0.4, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0,
 ];

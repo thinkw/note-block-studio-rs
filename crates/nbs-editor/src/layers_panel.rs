@@ -313,19 +313,40 @@ pub fn show_layers_panel(state: &mut EditorState, ui: &mut Ui) {
     let rows = (((area.height() - timeline_band() - bar_thickness()) / cell).floor() as u32)
         .saturating_sub(u32::from(show_reference_row))
         .max(1);
+    // 过小时只保留稀疏的层号，避免给每个亚像素行创建全套按钮。
+    if cell * ui.ctx().pixels_per_point() < 8.0 {
+        let stride = ((20.0 / cell).ceil().max(1.0) as u32).next_power_of_two();
+        let first = l0.next_multiple_of(stride);
+        let end = (l0 + rows).min(state.doc.song.layer_count());
+        for idx in (first..end).step_by(stride as usize) {
+            let y = rows_start.y + ((idx - l0) as f32 - state.viewport.sub_layer) * cell;
+            let p = ui.painter();
+            p.text(pos2(start.x + 6.0, y), egui::Align2::LEFT_TOP, (idx + 1).to_string(),
+                crate::fonts::main_font(), th.text_dim);
+            p.hline(start.x + 54.0..=area.right(), y, egui::Stroke::new(1.0, th.button));
+        }
+        panel_resize_handle(state, ui);
+        return;
+    }
     let layers = state.doc.song.layers.clone();
     let idle = state.window.is_none() && state.context_menu.is_none();
     let shift = ui.input(|i| i.modifiers.shift);
     let editing = state.editing_layer_name.clone();
 
-    for idx in l0..l0 + rows {
+    let clip = ui.clip_rect();
+    let mut row_clip = clip;
+    row_clip.min.y = row_clip.min.y.max(rows_start.y - ROW_LIFT * u);
+    row_clip.max.y = row_clip.max.y.min(rows_start.y + rows as f32 * cell);
+    ui.set_clip_rect(row_clip);
+    let extra = u32::from(state.viewport.sub_layer > 0.0);
+    for idx in l0..l0 + rows + extra {
         // 原版 `for (b = 0; b < totalrows; b += 1)` 把整列 19 行全画满（`control_draw.gml` 1298-1312）：
         // 超出图层数的行也画行框，只是数组越界的那几项被就地初始化成「空名称、音量 100、声道 100」。
         // 这些行上没有图层可改，所以只有「新建层」会真的响应，其余控件照画但不受理。
         let blank = Layer::default();
         let layer = layers.get(idx as usize).unwrap_or(&blank);
         let exists = (idx as usize) < layers.len();
-        let y1 = rows_start.y + (idx - l0) as f32 * cell - ROW_LIFT * u;
+        let y1 = rows_start.y + ((idx - l0) as f32 - state.viewport.sub_layer) * cell - ROW_LIFT * u;
         row(
             state,
             ui,
@@ -343,6 +364,8 @@ pub fn show_layers_panel(state: &mut EditorState, ui: &mut Ui) {
             exists,
         );
     }
+
+    ui.set_clip_rect(clip);
 
     if show_reference_row {
         reference_row(

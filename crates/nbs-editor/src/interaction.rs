@@ -184,7 +184,14 @@ impl InputSnapshot {
             ctrl: i.modifiers.ctrl,
             shift: i.modifiers.shift,
             alt: i.modifiers.alt,
-            scroll: crate::wheel_delta(i),
+            // 滚轮事件可能比帧末的 Ctrl 松开更早，不能再把缩放输入交给平移或改音高。
+            scroll: if i.events.iter().any(|event| matches!(event,
+                egui::Event::MouseWheel { modifiers, .. } if modifiers.ctrl || modifiers.command
+            )) {
+                egui::Vec2::ZERO
+            } else {
+                crate::wheel_delta(i)
+            },
             time: i.time,
         })
     }

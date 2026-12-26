@@ -235,7 +235,7 @@ pub fn collect_shortcuts(state: &EditorState, ctx: &Context) -> Vec<Command> {
         // :709 的总闸内），播放中按不动；按用户要求放开为播放中也可用（有意偏离）。
         // 原版把滚轮和 187/189（+ / -）写在同一个条件里：`mouse_wheel_up()` 也算放大。
         // 端口自加（用户要求）：指针悬停在琴键面板上时，缩放键走琴键独立档位
-        // （piano_scale，不影响其他面板）；否则维持原版行为缩放整窗口。
+        // （piano_scale，不影响其他面板）；否则等比例缩放画布。
         let over_piano = state
             .piano_rect
             .is_some_and(|r| r.contains(i.pointer.latest_pos().unwrap_or_default()));
@@ -253,12 +253,32 @@ pub fn collect_shortcuts(state: &EditorState, ctx: &Context) -> Vec<Command> {
         if p(Key::Minus) {
             out.push(zoom_down.clone());
         }
-        if ctrl {
-            let wheel = crate::wheel_delta(i).y;
-            if wheel > 0.0 {
-                out.push(zoom_up);
-            } else if wheel < 0.0 {
-                out.push(zoom_down);
+        let mut steps = 0.0;
+        let mut direct = false;
+        for event in &i.events {
+            match event {
+                Event::MouseWheel { unit, delta, source, modifiers, .. }
+                    if ctrl || modifiers.ctrl || modifiers.command =>
+                {
+                    steps += match unit {
+                        egui::MouseWheelUnit::Point => delta.y / 40.0,
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => delta.y,
+                    };
+                    direct |= *source == egui::MouseWheelSource::Trackpad
+                        || matches!(unit, egui::MouseWheelUnit::Point);
+                }
+                Event::Zoom(factor) if *factor > 0.0 => {
+                    steps += factor.ln() / crate::zoom::RATIO.ln();
+                    direct = true;
+                }
+                _ => {}
+            }
+        }
+        if steps.is_finite() && steps != 0.0 {
+            if over_piano {
+                out.push(if steps > 0.0 { zoom_up } else { zoom_down });
+            } else {
+                out.push(Command::CanvasZoom { steps, direct });
             }
         }
 
@@ -426,8 +446,8 @@ pub fn shortcut_help() -> Vec<(&'static str, &'static str)> {
         (
             "Ctrl + wheel",
             "Ctrl + 滚轮",
-            "Whole-window zoom (original steps 0.5..4)",
-            "整窗口缩放（原版档位 0.5..4）",
+            "Zoom canvas at pointer (1%–400%)",
+            "以鼠标为中心缩放画布（1%～400%）",
         ),
         (
             "Wheel",
@@ -533,8 +553,8 @@ pub fn shortcut_help() -> Vec<(&'static str, &'static str)> {
         (
             "Ctrl+0 / Ctrl+±",
             "Ctrl+0 / Ctrl+±",
-            "Reset / adjust whole-window zoom",
-            "重置 / 调整整窗口缩放",
+            "Reset / adjust canvas zoom",
+            "重置 / 调整画布缩放",
         ),
         (
             "Delete",

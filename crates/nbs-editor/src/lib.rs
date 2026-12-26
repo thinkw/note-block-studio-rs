@@ -43,6 +43,7 @@ pub mod theme;
 pub mod toolbar;
 pub mod transcription;
 pub mod viewport;
+mod zoom;
 pub mod windows;
 
 pub use app::show;
@@ -1210,6 +1211,68 @@ mod gui_window_tests {
                 .any(|&(_, c)| c == blue || c == red),
             "松手后不再有选择框"
         );
+    }
+
+    #[test]
+    fn canvas_zoom_input_fit_and_fractional_wheel() {
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut state = EditorState::for_test();
+        state.theme.apply(&ctx);
+        state.window = None;
+        state.doc.song.set(999, 1, nbs_core::model::Note::new(0, 45));
+        state.doc.song.recalculate();
+        frame_out(&mut state, &ctx, base_input());
+        let y = state.piano_rect.unwrap().max.y + 12.0;
+        let click = |state: &mut EditorState, x| {
+            let pos = egui::pos2(x, y);
+            for pressed in [true, false] {
+                let mut input = base_input();
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+                frame_out(state, &ctx, input);
+            }
+        };
+        click(&mut state, 1287.0);
+        assert!(state.zoom.input.is_some());
+        frame_out(&mut state, &ctx, base_input());
+        let mut input = base_input();
+        input.events.push(egui::Event::Text("1.0".into()));
+        frame_out(&mut state, &ctx, input);
+        assert_eq!(state.zoom.input.as_deref(), Some("1.0"));
+        let mut input = base_input();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true,
+            modifiers: egui::Modifiers::default(), repeat: false,
+        });
+        frame_out(&mut state, &ctx, input);
+        assert_eq!(state.prefs.window_scale, Some(0.01));
+        for _ in 0..12 {
+            frame_out(&mut state, &ctx, base_input());
+        }
+        assert_eq!(state.viewport.scale, 0.01);
+        assert_eq!(state.interaction.visible_notes, 1);
+        click(&mut state, 1356.0);
+        assert!(state.viewport.scale > 0.01 && state.viewport.scale < 0.1);
+        assert!(state.viewport.columns() >= 1000);
+        assert_eq!(state.viewport.view_tick(), 0.0);
+        let before = state.viewport.scale;
+        let mut input = base_input();
+        input.events.push(egui::Event::PointerMoved(state.viewport.origin + egui::vec2(50.0, 5.0)));
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 20.0),
+            source: egui::MouseWheelSource::Trackpad, phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::CTRL,
+        });
+        frame_out(&mut state, &ctx, input);
+        assert!((state.viewport.scale / before - 1.1_f32.sqrt()).abs() < 1e-5);
+        assert_eq!(ctx.zoom_factor(), 1.0);
+        let vp = &state.viewport;
+        let anchored = vp.view_layer() + 5.0 / vp.cell() as f64;
+        assert!((anchored - 5.0 / (before * 32.0) as f64).abs() < 1e-4);
     }
 
     /// 端口自加（用户要求）：状态栏最右侧的「琴键」开关切换 `flags.show_piano`。
@@ -3840,7 +3903,7 @@ mod gui_window_tests {
         for want in [
             "左键单击",
             "放置 / 覆盖音符",
-            "整窗口缩放（原版档位 0.5..4）",
+            "以鼠标为中心缩放画布（1%～400%）",
         ] {
             assert!(
                 t.iter().any(|x| x == want),

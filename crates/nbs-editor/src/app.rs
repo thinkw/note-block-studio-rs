@@ -136,7 +136,10 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState) {
     }
     // egui 内置控件（菜单、下拉条目、tooltip）走 TextStyle，原版这些控件全用
     // `font_main` 12px / `font_small` 10.67px —— 把默认档钉到原版字号。
-    ctx.options_mut(|o| o.quit_shortcuts.clear());
+    ctx.options_mut(|o| {
+        o.quit_shortcuts.clear();
+        o.zoom_with_keyboard = false;
+    });
     ctx.global_style_mut(|style| {
         let ts = &mut style.text_styles;
         ts.insert(egui::TextStyle::Small, crate::fonts::small_font());
@@ -210,10 +213,14 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState) {
 
     tabbar::show(state, ctx);
 
-    egui::Panel::bottom("nbs_status")
+    let status_rect = egui::Panel::bottom("nbs_status")
         .frame(tight())
         .exact_size(STATUS_HEIGHT)
-        .show(root, |ui| show_status_bar(state, ui));
+        .show(root, |ui| {
+            show_status_bar(state, ui);
+            ui.max_rect()
+        })
+        .inner;
 
     // 悬停琴键的五线谱：琴键面板里只登记请求，落笔延到中央面板之后（#112）。
     let mut chart: Option<ChartRequest> = None;
@@ -315,6 +322,7 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState) {
     show_windows(state, ctx);
     flush_all(state, ctx);
     tabbar::drag_shield(state, ctx);
+    crate::statusbar::paint_message(state, ctx, status_rect);
     // 原版 `window += w_menu`（show_menu_ext.gml:21）：下拉开着的时候，这一帧全屏的
     // 输入闸门都是抬着的（用户要求 #129：点菜单以外的地方只用来收菜单，
     // 不会顺手按到底下的按钮）。画布/琴键那几路读的是裸输入，各自有门

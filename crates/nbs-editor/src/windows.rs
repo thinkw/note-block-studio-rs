@@ -1961,16 +1961,14 @@ fn prefs_interface(
         PREFS_FONT,
         pg.ink(),
     );
-    let pct = (state.prefs.effective_scale(native) * 100.0).round() as i32;
-    // 原版灵敏度 `1 / window_scale^2`，而 `draw_dragvalue` 是拿它当除数用的：
-    // 100% 时约 10 像素进 1 格，400% 时不到 1 像素就进 1 格，倍率越大拖得越快。
-    let sens = 10000.0 / (pct * pct) as f32;
+    let pct = (state.canvas_target(native) * 100.0).round() as i32;
+    let sens = (10000.0 / (pct * pct) as f32).min(2.0);
     let drag = pg.drag(
         322.0,
         166.0,
         pct,
         sens,
-        50,
+        1,
         400,
         false,
         "",
@@ -1979,7 +1977,7 @@ fn prefs_interface(
     let sign_x = 322.0 + pg.measure("400", PREFS_FONT) + 4.0;
     pg.text(pg.row(sign_x, 166.0), "%", PREFS_FONT, pg.ink());
     if let Some(pct) = drag {
-        state.prefs.window_scale = Some(pct as f32 / 100.0);
+        state.set_canvas_zoom(pg.ui.ctx(), pct as f32 / 100.0, true);
         state.emit(Command::SavePreferences);
     }
     // 原版 `draw_button2(x1 + 394, y1 + 161, 72, "重置", window_scale == get_default_window_scale())`。
@@ -1990,12 +1988,12 @@ fn prefs_interface(
         tr("Reset", "重置"),
         state.prefs.scale_is_default(native),
     ) {
-        state.prefs.window_scale = None;
+        state.reset_window_scale(pg.ui.ctx());
         state.emit(Command::SavePreferences);
     }
 
     // 端口自加（用户要求 #92）：原版这个框里只有「缩放」和「重置」两样，下面这行是自加的。
-    // 判据用上面「缩放」显示的那个百分数（含系统 DPI），正好等于阈值时文字照画。
+    // 文字可读性取决于物理格距，因此阈值仍计入系统 DPI。
     // 位置选在框内 y=190：框是 150..214，不动任何原版坐标。
     let hide_label = tr("Hide note text:", "隐藏音符文字:");
     let hide_x = pg.text(pg.row(276.0, 190.0), hide_label, PREFS_FONT, pg.ink()) + 276.0 + 12.0;

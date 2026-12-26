@@ -629,7 +629,7 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
 
     // 滚轮：悬停音符调属性 / 按 `mousewheel` 档位决定是平移、换音色还是换键。
     // Ctrl+滚轮不在这里处理——原版把它归在键盘快捷键段（`control_draw.gml:736-751`），
-    // 改的是整窗口缩放，见 `shortcuts.rs`。
+    // 改的是画布缩放，见 `shortcuts.rs`。
     //
     // 一轮滚动只在开头定一次性质：指针是静止的，画面却跟着滚，不钉住的话滚到音符
     // 底下那一帧就会改道去调那颗音符（本机实测：快甩中途撞上音符 → 平移立刻停、
@@ -1302,6 +1302,9 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
         .x as f64
         + 8.0;
     c = seconds_step(c, tempo, cell, sec_gap);
+    while c * tempo * (cell as f64) < sec_gap {
+        c *= 2.0;
+    }
     let ticks_per_step = tempo * c;
     let px_per_step = (ticks_per_step * cell as f64) as f32;
     let starta = vp.start_tick as f64;
@@ -1309,21 +1312,15 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
     let x0 = vp.tick_x(vp.start_tick as i64);
     let mut sec = whole * c;
     let mut xx = (whole - starta / ticks_per_step) as f32 * px_per_step;
-    let mut first = true;
+    let mut label_end = rect.left();
     while xx < rect.width() + 16.0 * u {
         let x = x0 + xx;
-        p.text(
-            pos2(x, top),
-            if first {
-                Align2::LEFT_TOP
-            } else {
-                Align2::CENTER_TOP
-            },
-            time_str(sec),
-            crate::fonts::scaled(small_font(), u),
-            th.text,
-        );
-        first = false;
+        let label = p.layout_no_wrap(time_str(sec), crate::fonts::scaled(small_font(), u), th.text);
+        let left = (x - label.size().x * 0.5).max(rect.left());
+        if left >= label_end {
+            label_end = left + label.size().x + 5.0;
+            p.galley(pos2(left, top), label, th.text);
+        }
         shapes.push(Shape::rect_filled(
             Rect::from_min_size(pos2(x, top + 12.0 * u), Vec2::new(1.0, 3.0 * u)),
             0.0,
@@ -1334,16 +1331,17 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
     }
 
     // 同上（#90）：tick 号原样是「每 4 格标一个」，标签尺寸钉死后按 4 的整数倍放宽，
-    // 免得数字在缩小的格距上叠成一团。刻度线本身跟格距走，密度不动。
+    // 总列数越多，给刻度数字留的间隔也越大。
     let num_w =
         p.layout_no_wrap(
-            "0000".to_string(),
+            format!("{:04}", vp.start_tick.saturating_add(vp.columns())),
             crate::fonts::scaled(small_font(), u),
             th.text,
         )
         .size()
         .x + 4.0;
-    let num_every = tick_label_step(num_w, cell);
+    let num_every = tick_label_step(num_w + 6.0, cell).next_power_of_two();
+    let mark_every = ((4.0 / cell).ceil().max(1.0) as u32).next_power_of_two();
     // 原版 `for (a = 0; a <= totalcols)`：刻度线 + 每 4 tick 一个的 tick 号。
     for a in 0..=vp.columns() {
         let tick = vp.start_tick + a;
@@ -1351,8 +1349,17 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
         if x < rect.min.x - 1.0 || x > rect.max.x + 1.0 {
             continue;
         }
+        if tick % mark_every != 0 && tick % num_every != 0 {
+            continue;
+        }
         let by4 = tick % 4 == 0;
-        let h = if by4 { 7.0 * u } else { 4.0 * u };
+        let h = if cell < 8.0 {
+            if tick % num_every == 0 { 4.0 * u } else { 2.0 * u }
+        } else if by4 {
+            7.0 * u
+        } else {
+            4.0 * u
+        };
         shapes.push(Shape::rect_filled(
             Rect::from_min_size(pos2(x, top + 31.0 * u - h), Vec2::new(1.0, h)),
             0.0,
@@ -1378,8 +1385,12 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
     // （最靠下的）往回画的，后面的（更靠上的）过不了 `yy > last_tc_y`，
     // 所以每个 tick 列最终只留下最靠下的一枚 Tempo Changer。
     if let Some(bank) = state.icons.bank() {
+        let mut next_box = rect.left();
         for a in 0..=vp.columns() {
             let tick = vp.start_tick + a;
+            if cell < 8.0 && vp.tick_x(tick as i64) < next_box {
+                continue;
+            }
             let Some(col) = state.doc.song.column(tick) else {
                 continue;
             };
@@ -1397,6 +1408,7 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
                 th.text,
             );
             let w = galley.size().x;
+            next_box = xx + w + 12.0;
             let fill = if th.kind == ThemeKind::Dark {
                 Color32::from_gray(54)
             } else if th.kind == ThemeKind::Fluent {
@@ -1501,6 +1513,55 @@ fn draw_timeline(state: &EditorState, ui: &Ui, rect: Rect) {
     }
 }
 
+// 小于 8 个物理像素时合批画色块。亚像素音符按中心点归并，选中音符优先。
+#[derive(Default)]
+struct OverviewBlocks {
+    mesh: egui::Mesh,
+    pixels: std::collections::HashMap<(i32, i32), Color32>,
+}
+
+impl OverviewBlocks {
+    fn add(&mut self, state: &EditorState, at: Pos2, note: Note, opacity: f32, selected: bool, ppi: f32) {
+        let size = state.viewport.cell() * ppi;
+        let color = if selected {
+            state.theme.accent
+        } else {
+            use crate::fx::tiles::{instrument_color, NotePalette};
+            static PALETTE: std::sync::LazyLock<NotePalette> = std::sync::LazyLock::new(NotePalette::open);
+            let c = PALETTE.color(note.instrument).unwrap_or_else(|| {
+                instrument_color(state.doc.song.instrument_name(note.instrument), note.instrument)
+            });
+            alpha(c, (opacity.clamp(0.5, 1.0) * 255.0) as u8)
+        };
+        if size < 1.0 {
+            let center = at * ppi + Vec2::splat(size * 0.5);
+            let key = (center.x.floor() as i32, center.y.floor() as i32);
+            if selected {
+                self.pixels.insert(key, color);
+            } else {
+                self.pixels.entry(key).or_insert(color);
+            }
+        } else {
+            let snap = |v: f32| snap_px(v, ppi);
+            let end = at + Vec2::splat(state.viewport.cell());
+            self.mesh.add_colored_rect(
+                Rect::from_min_max(pos2(snap(at.x), snap(at.y)), pos2(snap(end.x), snap(end.y))),
+                color,
+            );
+        }
+    }
+
+    fn paint(mut self, p: &Painter, ppi: f32) {
+        for ((x, y), color) in self.pixels {
+            let min = pos2(x as f32 / ppi, y as f32 / ppi);
+            self.mesh.add_colored_rect(Rect::from_min_size(min, Vec2::splat(1.0 / ppi)), color);
+        }
+        if !self.mesh.is_empty() {
+            p.add(self.mesh);
+        }
+    }
+}
+
 fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
     let p = ui.painter().with_clip_rect(rect);
     let th = &state.theme;
@@ -1553,6 +1614,8 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
         // 半个屏幕像素、被过滤摊成一片灰；端口是硬边绘制，不丢会在密集处连成一片，
         // 反而比原版更抢眼。留 0.001 的余量：`viewport.scale` 是「绝对缩放 ÷ 系统 DPI」
         // 算出来的，150% 系统缩放下取 50% 档会折回 0.49999997，不能让它掉到下一档。
+        let bar_stride = ((24.0 / (ts as f32 * cell * ppi)).ceil().max(1.0) as u32)
+            .next_power_of_two();
         let draw_beat = eff > 0.201;
         let draw_sub_beat = eff >= 0.5 - 0.001;
         for tick in t0..t1 {
@@ -1561,6 +1624,9 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
                 continue;
             }
             let (w, c) = if tick % ts == 0 {
+                if (tick / ts) % bar_stride != 0 {
+                    continue;
+                }
                 (if thin_bar { w_line } else { w_bar }, bar)
             } else if tick % 4 == 0 {
                 if !draw_beat {
@@ -1610,6 +1676,9 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
     let hover = state.hover_cell.map(|(t, l)| (t as i64, l as i64));
 
     // 音符：唯一的查询入口，保证只处理可见区域
+    let ppi = ui.ctx().pixels_per_point();
+    let overview = cell * ppi < 8.0;
+    let mut blocks = OverviewBlocks::default();
     let notes = state.doc.song.notes_in_view(t0, t1, l0, l1);
     let visible_count = notes.len();
     for (tick, layer, note) in notes {
@@ -1627,6 +1696,10 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
             c += 0.5;
         }
         let at = vp.cell_rect(tick, layer).min;
+        if overview {
+            blocks.add(state, at, note, c, in_box, ppi);
+            continue;
+        }
         push_note(
             state,
             &p,
@@ -1645,7 +1718,7 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
     // 再交给 `draw_sound_stopper_guide` 裁到可见范围；闸门同样是「显示音符盒数值」。
     // 逐列画完再画下一列，等价于在这里一次性补上：带子只有 16px 宽，最多多压到
     // 前一列的右边缘 2px，而前一列的音符在原版里也是先画的。
-    if state.flags.show_numbers {
+    if !overview && state.flags.show_numbers {
         if let Some(bank) = state.icons.bank() {
             let dark = th.kind == ThemeKind::Dark || (th.kind == ThemeKind::Fluent && th.fdark);
             let visible_rows = (rect.height() / cell).floor() as i64;
@@ -1682,7 +1755,7 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
     // 原版 `selection_draw.gml:79-99`：salpha 基值 = `selection_alpha`（首选项
     // 「选择高亮显示强度」，出厂 0.8）；悬停那格与拖动选区时乘 `0.72`（>0.4 时），
     // 减选框压住的那格固定 0.5*0.625。低强度（≤0.4）悬停时直接乘 0，照抄。
-    let sel = state.doc.selection.clone();
+    let sel = &state.doc.selection;
     let sel_alpha = state.prefs.selection_alpha;
     if !sel.is_empty() {
         if let Some((bx0, by0, bx1, by1)) = sel.bounds() {
@@ -1706,10 +1779,17 @@ fn draw_grid(state: &mut EditorState, ui: &Ui, rect: Rect) {
                         salpha = 0.3125;
                     }
                     let pos = vp.cell_rect(at, al).min;
-                    push_note(state, &p, pos, n.note, 1.0, salpha);
+                    if overview {
+                        blocks.add(state, pos, n.note, 1.0, salpha > 0.0, ppi);
+                    } else {
+                        push_note(state, &p, pos, n.note, 1.0, salpha);
+                    }
                 }
             }
         }
+    }
+    if overview {
+        blocks.paint(&p, ppi);
     }
     state.interaction.visible_notes = visible_count + sel.len();
 
@@ -3676,6 +3756,21 @@ mod tests {
         assert!((line_w - 2.0).abs() < 1e-6, "指针竖线恒 2px，实际 {line_w}");
         // 图层栏那边取的是同一个带高，两边算出的行数才对得上。
         assert!((timeline_band() - TIMELINE_HEIGHT).abs() < 0.01);
+    }
+
+    #[test]
+    fn overview_merges_notes_in_one_pixel_and_preserves_selection() {
+        let _prefs = crate::isolate_prefs();
+        let mut state = ruler_state();
+        state.viewport.scale = 0.01;
+        let mut blocks = OverviewBlocks::default();
+        let note = Note::new(0, 45);
+        for tick in 0..4 {
+            let at = state.viewport.cell_rect(tick, 0).min;
+            blocks.add(&state, at, note, 1.0, tick == 1, 1.0);
+        }
+        assert_eq!(blocks.pixels.len(), 2);
+        assert_eq!(blocks.pixels[&(0, 0)], state.theme.accent);
     }
 
     #[test]
