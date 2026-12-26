@@ -52,8 +52,8 @@ pub struct Interaction {
     /// 供绘制阶段画框选矩形用 —— `draw_grid` 不直接读输入。
     pub latest_pos: Option<Pos2>,
     pub hover: Option<(i64, i64)>,
-    /// 拖拽越过网格边界时的自动滚动增量（每帧累加，上限 4 格）。
-    pub edge_scroll: Vec2,
+    /// 上一次边缘滚动的时间，离开热区或结束拖动后清空。
+    pub edge_scroll_time: Option<f64>,
     /// 正在进行的这一轮滚动（见 `grid::scroll_gesture`）。`None` = 轮与轮之间。
     pub scroll_gesture: Option<ScrollGesture>,
     pub cursor: CursorIcon,
@@ -76,7 +76,7 @@ impl Default for Interaction {
             pressed_pos: None,
             latest_pos: None,
             hover: None,
-            edge_scroll: Vec2::ZERO,
+            edge_scroll_time: None,
             scroll_gesture: None,
             cursor: CursorIcon::Default,
             click_in_grid: false,
@@ -107,7 +107,7 @@ impl Interaction {
         self.mode = DragMode::None;
         self.pressed_cell = None;
         self.pressed_pos = None;
-        self.edge_scroll = Vec2::ZERO;
+        self.edge_scroll_time = None;
         self.cursor = CursorIcon::Default;
         self.ctrl_at_press = false;
         self.alt_at_press = false;

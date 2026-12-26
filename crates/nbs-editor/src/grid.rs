@@ -98,6 +98,12 @@ fn reference_label_pos(grid: Rect, u: f32) -> Pos2 {
     pos2(grid.min.x + 15.0, grid.max.y - 1.0 + 10.0 * u)
 }
 
+// 浮动选区已从歌曲中抬出，向右移动后仍需保留它所在的视口。
+fn timeline_tail(state: &EditorState) -> u32 {
+    let right = state.doc.selection.bounds().map_or(0, |b| b.2.max(0) as u32);
+    state.doc.song.enda.max(right)
+}
+
 pub fn show_grid(state: &mut EditorState, ui: &mut Ui, area: Rect) {
     // 原版 `control_draw.gml:308` 的巨型门：播放器（非下落模式）整块网格绘制与输入
     // 都不跑，画布只剩中央歌曲信息区（:2338-2420）。
@@ -111,8 +117,8 @@ pub fn show_grid(state: &mut EditorState, ui: &mut Ui, area: Rect) {
 
     state.viewport.origin = grid_rect.min;
     state.viewport.size = grid_rect.size();
-    let (enda, layer_count) = (state.doc.song.enda, state.doc.song.layer_count());
-    let max_start = enda.max(64);
+    let layer_count = state.doc.song.layer_count();
+    let max_start = timeline_tail(state).max(64);
     // 连亚格一起夹：真位置 = 整数起点 + 亚格，只夹整数的话末端会多出半格滚不动。
     state
         .viewport
@@ -135,6 +141,9 @@ pub fn show_grid(state: &mut EditorState, ui: &mut Ui, area: Rect) {
 
     handle_timeline_input(state, &input, timeline_rect, grid_rect);
     handle_grid_input(state, &input, grid_rect);
+    if state.interaction.edge_scroll_time.is_some() {
+        ui.ctx().request_repaint();
+    }
     handle_scrollbar_input(state, &input, hbar_rect, vbar_rect);
 
     draw_timeline(state, ui, timeline_rect);
@@ -484,8 +493,8 @@ fn handle_timeline_input(state: &mut EditorState, input: &InputSnapshot, rect: R
     clamp_section(state);
 
     // ---- 进行中的拖拽：原版 `:1056-1120` 只认「左键还按着没」，鼠标出格也继续跟。
-    let mode = state.interaction.mode.clone();
-    if let Some(pos) = input.pointer.filter(|_| mode != DragMode::None) {
+    if let Some(pos) = input.pointer.filter(|_| matches!(state.interaction.mode, DragMode::DragMarker | DragMode::PressTimeline { .. } | DragMode::DragSectionStart | DragMode::DragSectionEnd)) {
+        let mode = state.interaction.mode.clone();
         let tick = ruler_tick(&state.viewport, pos.x);
         match mode {
             DragMode::DragMarker => {
@@ -661,14 +670,26 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
         }
     }
 
-    if !interactive {
-        if state.interaction.is_dragging() {
+    // 已从网格起拖时，指针移到标尺、滚动条或侧栏也继续跟踪。
+    let captured = !blocked && input.pointer.is_some() && (
+        matches!(state.interaction.mode, DragMode::MoveSelection { .. } | DragMode::BoxSelect { .. })
+        || (state.interaction.mode == DragMode::None && state.interaction.pressed_cell.is_some()
+            && (input.primary_down || input.secondary_down || input.primary_released || input.secondary_released))
+    );
+    if !interactive && !captured {
+        state.interaction.edge_scroll_time = None;
+        if state.interaction.is_dragging() || state.interaction.pressed_cell.is_some() {
             finish_drag(state, input, hover);
         }
         return;
     }
 
-    let (t, l) = (hover.unwrap().0, hover.unwrap().1);
+    let drag_cell = |vp: &crate::viewport::Viewport| {
+        let pos = rect.clamp(input.pointer.unwrap());
+        (vp.x_tick(pos.x.min(rect.right() - 0.01)).max(0),
+         vp.y_layer(pos.y.min(rect.bottom() - 0.01)).max(0))
+    };
+    let (mut t, mut l) = hover.unwrap_or_else(|| drag_cell(&state.viewport));
     let cell = (t as u32, l as u32);
 
     // ---- 按下 ----
@@ -716,13 +737,13 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
     if let (Some(anchor), Some(start_pos), Some(pos)) = (pressed, pressed_pos, input.pointer) {
         let moved = (pos - start_pos).length() > 5.0 || Some((t, l)) != Some(anchor);
         if moved {
-            if input.primary_down && state.interaction.mode == DragMode::None {
+            if (input.primary_down || (input.primary_released && !interactive && !state.interaction.secondary_at_press)) && state.interaction.mode == DragMode::None {
                 state.interaction.mode = DragMode::BoxSelect {
                     anchor,
                     subtract: false,
                     alt_copy: state.interaction.alt_at_press,
                 };
-            } else if input.secondary_down && state.interaction.mode == DragMode::None {
+            } else if (input.secondary_down || (input.secondary_released && !interactive && state.interaction.secondary_at_press)) && state.interaction.mode == DragMode::None {
                 state.interaction.mode = DragMode::BoxSelect {
                     anchor,
                     subtract: true,
@@ -732,19 +753,27 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
         }
     }
 
-    // ---- 拖拽中：移动浮动选区 / 边缘自动滚动 ----
-    match state.interaction.mode.clone() {
+    // 先滚动再换算格坐标，静止指针也能连续移动选区，松手时只更新终点。
+    if matches!(state.interaction.mode, DragMode::MoveSelection { .. } | DragMode::BoxSelect { .. }) {
+        let held = if state.interaction.secondary_at_press { input.secondary_down } else { input.primary_down };
+        let moved = pressed_pos.zip(input.pointer).is_some_and(|(a, b)| a.distance(b) > 3.0);
+        if held && (moved || matches!(state.interaction.mode, DragMode::BoxSelect { .. })) {
+            edge_scroll(state, input, rect);
+        } else {
+            state.interaction.edge_scroll_time = None;
+        }
+        (t, l) = drag_cell(&state.viewport);
+        state.hover_cell = Some((t as u32, l as u32));
+    }
+    match state.interaction.mode {
         DragMode::MoveSelection { grab, origin, .. } => {
-            let nx = t - grab.0 + origin.0;
-            let ny = l - grab.1 + origin.1;
+            let nx = (t - grab.0 + origin.0).max(0);
+            let ny = (l - grab.1 + origin.1).max(0);
             state.doc.set_selection_origin(nx, ny);
             state.interaction.cursor = CursorIcon::Grabbing;
-            edge_scroll(state, input, rect);
         }
         DragMode::BoxSelect { .. } => {
-            // 原版框选进行中是 `cr_handpoint`（`control_draw.gml:904`），不是十字。
             state.interaction.cursor = CursorIcon::PointingHand;
-            edge_scroll(state, input, rect);
         }
         DragMode::PanView {
             start,
@@ -785,65 +814,48 @@ fn handle_grid_input(state: &mut EditorState, input: &InputSnapshot, rect: Rect)
     finish_drag(state, input, Some((t, l)));
 }
 
-/// 拖拽越过网格边界时自动滚动（原版 dragincxr/xl/yd/yu 的等价实现）。
+/// 以界面点/秒计速。边缘内 30 点起步，越界后继续加速，两个轴各自限速。
 fn edge_scroll(state: &mut EditorState, input: &InputSnapshot, rect: Rect) {
+    fn velocity(p: f32, min: f32, max: f32) -> f64 {
+        let band = 30.0_f32.min((max - min) * 0.5);
+        let distance = (p - min).min(max - p);
+        let direction = if p < (min + max) * 0.5 { -1.0 } else { 1.0 };
+        let depth = (band - distance).clamp(0.0, 90.0) as f64;
+        direction * depth * (6.0 + depth * 0.1)
+    }
+    let previous = state.interaction.edge_scroll_time.take();
     let Some(pos) = input.pointer else { return };
-    let edge = 28.0 * state.viewport.u();
-    let dx = if pos.x < rect.min.x + edge {
-        -1.0
-    } else if pos.x > rect.max.x - edge {
-        1.0
+    let dt = previous.map_or(1.0 / 60.0, |last| (input.time - last).clamp(0.0, 0.05));
+    let tail = timeline_tail(state);
+    let vp = &mut state.viewport;
+    let x = vp.view_tick();
+    let y = vp.view_layer();
+    let w = vp.cell_width() as f64;
+    let h = vp.cell() as f64;
+    let max_x = if matches!(state.interaction.mode, DragMode::MoveSelection { .. }) {
+        (u32::MAX - vp.columns() - 1) as f64
     } else {
-        0.0
+        tail.max(64) as f64
     };
-    let dy = if pos.y < rect.min.y + edge {
-        -1.0
-    } else if pos.y > rect.max.y - edge {
-        1.0
-    } else {
-        0.0
-    };
-    let e = &mut state.interaction.edge_scroll;
-    e.x = (e.x + dx * 0.18).clamp(-4.0, 4.0);
-    e.y = (e.y + dy * 0.18).clamp(-4.0, 4.0);
-    let ix = e.x.trunc() as i64;
-    let iy = e.y.trunc() as i64;
-    let mut moved_x = 0i64;
-    let mut moved_y = 0i64;
-    // 边缘自动滚动是「位移」语义：余量本来就在 `e` 里，亚格原样保留（不套 setter）。
-    if ix != 0 {
-        let before = state.viewport.start_tick as i64;
-        state.viewport.start_tick = (before + ix).max(0) as u32;
-        e.x -= ix as f32;
-        moved_x = state.viewport.start_tick as i64 - before;
-    }
-    if iy != 0 {
-        let before = state.viewport.start_layer as i64;
-        state.viewport.start_layer = (before + iy).max(0) as u32;
-        e.y -= iy as f32;
-        moved_y = state.viewport.start_layer as i64 - before;
-    }
-    // 原版 `control_draw.gml:1092-1095`：拖框期间视口被边缘滚动推动时，
-    // 按下像素跟着平移（`select_pressx += 32 * (a - starta)`），
-    // 矩形才不会锚在屏幕上漂。滚轮滚动原版不补偿，这里也不补。
-    if (moved_x != 0 || moved_y != 0)
-        && matches!(state.interaction.mode, DragMode::BoxSelect { .. })
-    {
-        let cell = state.viewport.cell();
-        if let Some(pos) = state.interaction.pressed_pos.as_mut() {
-            pos.x -= moved_x as f32 * state.viewport.cell_width();
-            pos.y -= moved_y as f32 * cell;
+    let max_y = state.doc.song.layer_count().saturating_sub(1).max(8) as f64;
+    vp.set_view_tick((x + velocity(pos.x, rect.left(), rect.right()) * dt / w).clamp(0.0, max_x));
+    vp.set_view_layer((y + velocity(pos.y, rect.top(), rect.bottom()) * dt / h).clamp(0.0, max_y));
+    let dx = vp.view_tick() - x;
+    let dy = vp.view_layer() - y;
+    if dx != 0.0 || dy != 0.0 {
+        state.interaction.edge_scroll_time = Some(input.time);
+        if matches!(state.interaction.mode, DragMode::BoxSelect { .. }) {
+            if let Some(start) = state.interaction.pressed_pos.as_mut() {
+                *start -= Vec2::new((dx * w) as f32, (dy * h) as f32);
+            }
         }
-    }
-    if dx == 0.0 {
-        e.x *= 0.8;
-    }
-    if dy == 0.0 {
-        e.y *= 0.8;
     }
 }
 
 fn finish_drag(state: &mut EditorState, input: &InputSnapshot, hover: Option<(i64, i64)>) {
+    if !input.primary_released && !input.secondary_released && !input.middle_released {
+        return;
+    }
     let mode = state.interaction.mode.clone();
     let pressed = state.interaction.pressed_cell;
     let ctrl = state.interaction.ctrl_at_press;
@@ -992,7 +1004,7 @@ fn h_geometry(state: &EditorState, rect: Rect) -> (f32, f32, Rect) {
     let (ms, thumb_w, max_val) = bar_metrics(
         rect.width(),
         state.viewport.columns() as f32,
-        state.doc.song.enda as f32,
+        timeline_tail(state) as f32,
     );
     let val = (state.viewport.start_tick as f32).clamp(0.0, max_val);
     (
@@ -1147,7 +1159,7 @@ fn scroll_bars(state: &mut EditorState, input: &InputSnapshot, cell: f32, axis: 
     };
     let cur = (state.viewport.view_tick(), state.viewport.view_layer());
     let hi = (
-        (state.doc.song.enda as f64).max(cur.0),
+        (timeline_tail(state) as f64).max(cur.0),
         (state.doc.song.endb as f64).max(cur.1),
     );
     state.viewport.set_view_tick((cur.0 + hx as f64).clamp(0.0, hi.0));
@@ -1192,7 +1204,7 @@ fn handle_scrollbar_input(state: &mut EditorState, input: &InputSnapshot, hbar: 
         }
     }
     if input.primary_down {
-        match state.interaction.mode.clone() {
+        match state.interaction.mode {
             DragMode::DragScrollbarH { grab } => {
                 let ratio = (pos.x - grab - hbar.min.x) / hbar.width();
                 state.viewport.set_view_tick(bar_value(ratio, hm, hmax) as f64);
@@ -3994,6 +4006,69 @@ mod tests {
         assert_eq!(tick_label_step(28.0, 3.2) % 4, 0, "放宽后仍落在 4 的倍数上");
     }
 
+    #[test]
+    fn stationary_selection_drag_scrolls_past_song_end_and_undoes_once() {
+        let _prefs = crate::isolate_prefs();
+        let g = grid_rect();
+        let mut st = ruler_state();
+        st.viewport.origin = g.min;
+        st.viewport.horizontal_ratio = 0.25;
+        st.doc.place_note(8, 1, Note::new(0, 45));
+        st.doc.place_note(11, 1, Note::new(0, 47));
+        st.doc.select_rect(8, 1, 11, 1, false, false, false);
+        let before = st.doc.history.len();
+        let grab = st.viewport.cell_rect(11, 1).center();
+        handle_grid_input(&mut st, &mouse_xy(grab.x, grab.y, true, true, false), g);
+        let mut drag = mouse_xy(g.right() + 60.0, grab.y, false, true, false);
+        for frame in 1..=60 {
+            drag.time = frame as f64 / 60.0;
+            handle_grid_input(&mut st, &drag, g);
+            let tick = st.viewport.x_tick(g.right() - 0.01);
+            assert!(st.doc.selection.contains(tick, 1));
+            assert!(st.doc.selection.contains(tick - 3, 1));
+            assert!(timeline_tail(&st) as f64 >= st.viewport.view_tick());
+        }
+        let view = st.viewport.view_tick();
+        assert!(view > 64.0);
+        let x = st.doc.selection.x;
+        drag.primary_down = false;
+        drag.primary_released = true;
+        handle_grid_input(&mut st, &drag, g);
+        assert_eq!(st.doc.selection.x, x);
+        assert_eq!(st.viewport.view_tick(), view);
+        assert!(st.interaction.edge_scroll_time.is_none());
+        assert_eq!(st.doc.history.len(), before + 1);
+        assert!(st.doc.undo());
+        assert!(st.doc.selection.contains(11, 1));
+    }
+
+    #[test]
+    fn box_drag_outside_tracks_both_axes_and_stops_inside() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = ruler_state();
+        let g = grid_rect();
+        st.viewport.origin = g.min;
+        st.doc.song.layers.resize(32, Default::default());
+        st.doc.place_note(12, 6, Note::new(0, 45));
+        handle_grid_input(&mut st, &mouse_xy(60.0, g.top() + 40.0, true, true, false), g);
+        let mut drag = mouse_xy(g.right() + 50.0, g.bottom() + 50.0, false, true, false);
+        for frame in 1..=10 {
+            drag.time = frame as f64 / 60.0;
+            handle_grid_input(&mut st, &drag, g);
+        }
+        let view = (st.viewport.view_tick(), st.viewport.view_layer());
+        assert!(view.0 > 3.0 && view.1 > 3.0);
+        let pos = g.center();
+        handle_grid_input(&mut st, &mouse_xy(pos.x, pos.y, false, true, false), g);
+        assert_eq!(view, (st.viewport.view_tick(), st.viewport.view_layer()));
+        assert!(st.interaction.edge_scroll_time.is_none());
+        drag.primary_down = false;
+        drag.primary_released = true;
+        handle_grid_input(&mut st, &drag, g);
+        st.flush(&egui::Context::default());
+        assert!(st.doc.selection.contains(12, 6));
+    }
+
     /// 原版 `control_draw.gml:1092-1095`：拖框期间边缘自动滚动推动视口时，
     /// 按下像素跟着平移（`select_pressx += 32 * (a - starta)`），矩形锚在格子上不漂。
     /// 移动浮动选区（锚在格子空间）不需要补偿，按下像素原样不动。
@@ -4012,12 +4087,13 @@ mod tests {
             alt_copy: false,
         };
         st.interaction.pressed_pos = Some(pos2(100.0, 100.0));
-        let from = st.viewport.start_tick;
+        let from = st.viewport.view_tick();
         for _ in 0..8 {
+            input.time += 1.0 / 60.0;
             edge_scroll(&mut st, &input, g);
         }
-        let moved = from as i64 - st.viewport.start_tick as i64;
-        assert!(moved > 0, "左边缘滚动应把视口往左推，实际移动 {moved}");
+        let moved = from - st.viewport.view_tick();
+        assert!(moved > 0.0, "左边缘滚动应把视口往左推，实际移动 {moved}");
         let press = st.interaction.pressed_pos.unwrap();
         assert!(
             (press.x - (100.0 + moved as f32 * st.viewport.cell())).abs() < 0.01,
@@ -4034,6 +4110,7 @@ mod tests {
         };
         st.interaction.pressed_pos = Some(pos2(100.0, 100.0));
         for _ in 0..8 {
+            input.time += 1.0 / 60.0;
             edge_scroll(&mut st, &input, g);
         }
         assert_ne!(st.viewport.start_tick, 0, "对照组：滚视口确实发生了");
