@@ -721,8 +721,10 @@ fn main() -> eframe::Result<()> {
     let prefs = nbs_io::prefs::Preferences::load();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("nbs-rust")
+        .with_maximized(true)
         // 子浮窗要和根窗口共用同一份 GL 配置；根窗口仍由 update() 自己铺不透明底。
         .with_transparent(true);
+    // 主窗口启动时最大化，以下初始尺寸供还原窗口时使用。
     // 原版 `control_create.gml:707-720`：播放器档窗口 800×500×window_scale，
     // 最小尺寸相同；编辑器档 min 也是 800×500×scale，端口沿用自定的 960×620。
     // 端口 `window_scale` 只缩画布不缩窗口（#80 定案），这里取基准尺寸。
