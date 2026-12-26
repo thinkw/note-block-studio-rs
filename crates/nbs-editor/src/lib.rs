@@ -3432,6 +3432,33 @@ mod gui_window_tests {
     }
 
     #[test]
+    fn native_copy_event_writes_clipboard_and_pastes_at_pointer() {
+        let _prefs = isolate_prefs();
+        let ctx = egui::Context::default();
+        let mut st = EditorState::for_test();
+        st.theme.apply(&ctx);
+        st.window = None;
+        st.doc.place_note(3, 0, nbs_core::Note::new(0, 45));
+        st.doc.place_note(5, 1, nbs_core::Note::new(0, 47));
+        st.doc.select_all();
+        let mut input = base_input();
+        input.events.push(egui::Event::Copy);
+        let output = frame_out(&mut st, &ctx, input);
+        assert_eq!(st.clipboard.len(), 2);
+        assert_eq!(st.doc.selection.len(), 2);
+        let text = output.platform_output.commands.iter().find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        }).expect("copy should write the system clipboard");
+        let mut input = base_input();
+        input.events.push(egui::Event::PointerMoved(st.viewport.cell_rect(12, 3).center()));
+        input.events.push(egui::Event::Paste(text));
+        frame_out(&mut st, &ctx, input);
+        assert!(st.doc.song.has(3, 0) && st.doc.song.has(5, 1));
+        assert!(st.doc.selection.contains(12, 3) && st.doc.selection.contains(14, 4));
+    }
+
+    #[test]
     fn copy_and_cut_use_the_global_clipboard_across_tabs() {
         let _prefs = isolate_prefs();
         let ctx = egui::Context::default();

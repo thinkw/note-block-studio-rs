@@ -667,9 +667,15 @@ impl Document {
 
     /// 粘贴到 `(x, y)`：先落定旧选区，再生成一个新的浮动选区。
     pub fn paste(&mut self, x: i64, y: i64) {
-        let items = self.clipboard.clone();
-        if items.is_empty() {
-            return;
+        let mut items = self.clipboard.clone();
+        let Some(first) = items.first() else { return };
+        // 减选和外部剪贴板可能留有前导空行、空列。两轴的最小值可来自不同音符。
+        let (left, top) = items.iter().fold((first.dx, first.dy), |(x, y), n| {
+            (x.min(n.dx), y.min(n.dy))
+        });
+        for n in &mut items {
+            n.dx -= left;
+            n.dy -= top;
         }
         let mut tx = self.begin(crate::tr("Paste", "粘贴"));
         tx.track_selection();
@@ -1024,6 +1030,25 @@ mod tests {
         doc.place_selection();
         assert_eq!(doc.song.get(10, 0), Some(Note::new(0, 45)));
         assert_eq!(doc.song.get(11, 0), Some(Note::new(0, 47)));
+    }
+
+    #[test]
+    fn paste_anchors_sparse_notes_after_removing_the_original_corner() {
+        let mut doc = Document::new();
+        doc.place_note(0, 0, Note::new(0, 40));
+        doc.place_note(2, 4, Note::new(0, 42));
+        doc.place_note(11, 1, Note::new(0, 43));
+        doc.select_all();
+        doc.selection_remove_rect(0, 0, 0, 0);
+        doc.copy_selection();
+        let text = doc.clipboard_text.clone();
+        doc.paste(50, 8);
+        assert_eq!(doc.selection.bounds(), Some((50, 8, 59, 11)));
+        assert!(doc.selection.contains(50, 11) && doc.selection.contains(59, 8));
+        assert!(!doc.selection.contains(50, 8));
+        doc.paste_text(&text, 70, 12);
+        assert_eq!(doc.selection.bounds(), Some((70, 12, 79, 15)));
+        assert!(doc.selection.contains(70, 15) && doc.selection.contains(79, 12));
     }
 
     #[test]

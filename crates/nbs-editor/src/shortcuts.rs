@@ -102,12 +102,42 @@ pub fn collect_shortcuts(state: &EditorState, ctx: &Context) -> Vec<Command> {
         let ctrl = ctrl_chord(i);
         let shift = shift_chord(i);
 
-        // 系统剪贴板粘贴（可能来自其它程序的 OpenNBS selection_code 文本）。
-        // 播放器是只读档位，不接粘贴（原版也没有这条路径）。
+        // 快捷键先于画布处理。用粘贴事件发生时的坐标，避免读到上一帧的悬停格。
+        let paste = |text: Option<String>| {
+            let vp = &state.viewport;
+            let mut pointer = state.interaction.latest_pos.or(i.pointer.hover_pos());
+            for event in &i.events {
+                match event {
+                    Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => pointer = Some(*pos),
+                    Event::PointerGone => pointer = None,
+                    Event::Paste(_) | Event::Key { key: Key::V, pressed: true, .. } => break,
+                    _ => {}
+                }
+            }
+            let cell = pointer.and_then(|pos| vp.cell_at(pos))
+                .unwrap_or((vp.start_tick, vp.start_layer));
+            Command::PasteAt { cell, text }
+        };
+        // egui-winit 通常用剪贴板事件替代按键。兼容同时上报两者的宿主。
+        let mut copied = false;
+        let mut cut = false;
+        let mut pasted_text = false;
         if !state.player {
             for e in &i.events {
-                if let Event::Paste(text) = e {
-                    out.push(Command::PasteText(text.clone()));
+                match e {
+                    Event::Copy if !state.is_playing() => {
+                        out.push(Command::Copy);
+                        copied = true;
+                    }
+                    Event::Cut if !state.is_playing() => {
+                        out.push(Command::Cut);
+                        cut = true;
+                    }
+                    Event::Paste(text) => {
+                        out.push(paste(Some(text.clone())));
+                        pasted_text = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -182,14 +212,14 @@ pub fn collect_shortcuts(state: &EditorState, ctx: &Context) -> Vec<Command> {
                 if !state.player && p(Key::I) {
                     out.push(Command::InvertSelection);
                 }
-                if !state.player && p(Key::C) {
+                if !state.player && !copied && p(Key::C) {
                     out.push(Command::Copy);
                 }
-                if !state.player && p(Key::X) {
+                if !state.player && !cut && p(Key::X) {
                     out.push(Command::Cut);
                 }
-                if !state.player && p(Key::V) {
-                    out.push(Command::Paste);
+                if !state.player && p(Key::V) && !pasted_text {
+                    out.push(paste(None));
                 }
                 if !state.player && p(Key::Z) {
                     out.push(Command::Undo);
@@ -743,6 +773,51 @@ mod tests {
         let mut out = Vec::new();
         let _ = crate::test_frame(&ctx, raw, |c| out = collect_shortcuts(state, c.ctx()));
         out
+    }
+
+    #[test]
+    fn clipboard_events_and_key_fallback_dispatch_once() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = EditorState::for_test();
+        st.window = None;
+        for (event, k, cmd) in [
+            (Event::Copy, Key::C, Command::Copy),
+            (Event::Cut, Key::X, Command::Cut),
+        ] {
+            let press = key(k, true, egui::Modifiers::CTRL);
+            assert_eq!(cmds_in(&st, vec![event.clone()]), vec![cmd.clone()]);
+            assert_eq!(cmds_in(&st, vec![press.clone()]), vec![cmd.clone()]);
+            assert_eq!(cmds_in(&st, vec![press, event]), vec![cmd]);
+        }
+        st.player = true;
+        assert!(cmds_in(&st, vec![Event::Copy, Event::Cut]).is_empty());
+    }
+
+    #[test]
+    fn paste_uses_pointer_at_keypress_once_even_with_system_clipboard_event() {
+        let _prefs = crate::isolate_prefs();
+        let mut st = EditorState::for_test();
+        st.window = None;
+        st.viewport.origin = egui::pos2(100.0, 50.0);
+        st.viewport.scale = 0.5;
+        st.viewport.horizontal_ratio = 0.25;
+        st.viewport.set_view_tick(30.75);
+        st.viewport.set_view_layer(4.5);
+        st.hover_cell = Some((33, 5));
+        st.interaction.latest_pos = Some(st.viewport.cell_rect(33, 5).center());
+        let pos = st.viewport.cell_rect(50, 8).center();
+        let mut events = vec![
+            Event::PointerMoved(pos),
+            key(Key::V, true, egui::Modifiers::CTRL),
+            Event::PointerMoved(pos + egui::vec2(20.0, 32.0)),
+        ];
+        assert_eq!(cmds_in(&st, events.clone()), vec![Command::PasteAt {
+            cell: (50, 8), text: None,
+        }]);
+        events.push(Event::Paste("0|1|".into()));
+        assert_eq!(cmds_in(&st, events), vec![Command::PasteAt {
+            cell: (50, 8), text: Some("0|1|".into()),
+        }]);
     }
 
     /// 原版 `control_draw.gml:647`：Ctrl+W 关台前标签，Shift 键和前台窗口都能挡掉；

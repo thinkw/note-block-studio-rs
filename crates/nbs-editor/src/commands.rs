@@ -35,6 +35,7 @@ pub enum Command {
     Cut,
     Paste,
     PasteText(String),
+    PasteAt { cell: (u32, u32), text: Option<String> },
     Delete,
     SelectAll,
     Deselect,
@@ -692,37 +693,29 @@ pub fn dispatch(state: &mut EditorState, cmd: Command, ctx: &Context) {
             ctx.copy_text(state.clipboard_text.clone());
             state.set_message(tr("Cut", "已剪切"));
         }
-        Command::Paste => {
-            state.doc.clipboard = state.clipboard.clone();
-            state.doc.clipboard_text = state.clipboard_text.clone();
-            let (x, y) = state
-                .hover_cell
-                .map(|(t, l)| (t as i64, l as i64))
-                .unwrap_or((
-                    state.viewport.start_tick as i64,
-                    state.viewport.start_layer as i64,
-                ));
-            state.doc.paste(x, y);
-            state.set_message(tr(
-                "Pasted (floating selection; drag to place)",
-                "已粘贴（浮动选区，拖拽可定位）",
-            ));
+        Command::Paste | Command::PasteText(_) => {
+            let cell = state.hover_cell.unwrap_or((state.viewport.start_tick, state.viewport.start_layer));
+            let text = match cmd {
+                Command::PasteText(text) => Some(text),
+                _ => None,
+            };
+            dispatch(state, Command::PasteAt { cell, text }, ctx);
         }
-        Command::PasteText(text) => {
-            let (x, y) = state
-                .hover_cell
-                .map(|(t, l)| (t as i64, l as i64))
-                .unwrap_or((
-                    state.viewport.start_tick as i64,
-                    state.viewport.start_layer as i64,
-                ));
-            if text.contains('|') {
+        Command::PasteAt { cell, text } => {
+            let (x, y) = (cell.0 as i64, cell.1 as i64);
+            if let Some(text) = text.filter(|s| s.contains('|')) {
                 state.doc.paste_text(&text, x, y);
                 state.clipboard = state.doc.clipboard.clone();
                 state.clipboard_text = state.doc.clipboard_text.clone();
                 state.set_message(tr("Pasted from clipboard text", "已从剪贴板文本粘贴"));
             } else {
-                dispatch(state, Command::Paste, ctx);
+                state.doc.clipboard = state.clipboard.clone();
+                state.doc.clipboard_text = state.clipboard_text.clone();
+                state.doc.paste(x, y);
+                state.set_message(tr(
+                    "Pasted (floating selection; drag to place)",
+                    "已粘贴（浮动选区，拖拽可定位）",
+                ));
             }
         }
         Command::Delete => {

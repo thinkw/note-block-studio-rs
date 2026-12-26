@@ -2220,7 +2220,7 @@ fn draw_context_menu(state: &mut EditorState, ui: &Ui) {
                         close = true;
                     }
                     if item(ui, tr("Paste  Ctrl+V", "粘贴  Ctrl+V")) {
-                        cmds.push(Command::Paste);
+                        cmds.push(Command::PasteAt { cell: menu.cell, text: None });
                         close = true;
                     }
                     if item(ui, tr("Delete  Delete", "删除  Delete")) {
@@ -2257,8 +2257,7 @@ fn draw_context_menu(state: &mut EditorState, ui: &Ui) {
                         }
                     }
                     if item(ui, tr("Paste here", "在此粘贴到此处")) {
-                        cmds.push(Command::Paste);
-                        state.hover_cell = Some(menu.cell);
+                        cmds.push(Command::PasteAt { cell: menu.cell, text: None });
                         close = true;
                     }
                     ui.separator();
